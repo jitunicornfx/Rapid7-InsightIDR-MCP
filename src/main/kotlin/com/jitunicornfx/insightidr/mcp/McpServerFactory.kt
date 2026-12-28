@@ -77,6 +77,11 @@ const val UPDATE_LOGGER_NAME = "$SERVER_NAME.update"
  * callback: [Server.onConnect] fires as connections arrive, so each newly-seen session in
  * [Server.sessions] gets its [ServerSession.onInitialized] hook registered exactly once. [notify]
  * performs the actual delivery (injected so tests can observe it without a live client).
+ *
+ * A client on the request-scoped protocol 2026-07-28, which SDK 0.17.0 serves with no configuration,
+ * never sends `initialize`, so this hook never fires for it and it is not sent the notice. Read from
+ * the SDK source on 2026-12-28, not measured with such a client. The notice is best-effort anyway:
+ * `insightidr_server_info` is where the update status is always available.
  */
 fun Server.attachUpdateNotifier(
     scope: kotlinx.coroutines.CoroutineScope,
@@ -86,7 +91,7 @@ fun Server.attachUpdateNotifier(
     onConnect {
         sessions.values.forEach { session ->
             if (handled.add(session.sessionId)) {
-                session.onInitialized { scope.launch { runCatching { notify(session) } } }
+                session.onInitialized { scope.launch { bestEffort { notify(session) } } }
             }
         }
     }

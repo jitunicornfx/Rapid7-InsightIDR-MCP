@@ -22,7 +22,7 @@ import io.modelcontextprotocol.kotlin.sdk.client.StreamableHttpClientTransport
 import io.modelcontextprotocol.kotlin.sdk.types.Implementation
 import io.modelcontextprotocol.kotlin.sdk.types.LoggingMessageNotification
 import io.modelcontextprotocol.kotlin.sdk.types.Method
-import io.ktor.utils.io.readUTF8Line
+import io.ktor.utils.io.readLine
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -183,7 +183,7 @@ class HttpRuntimeTest {
     }
 
     @Test
-    @Suppress("DEPRECATION") // SseClientTransport, deprecated in SDK 0.16.0; the server still serves SSE
+    @Suppress("DEPRECATION") // SseClientTransport, deprecated since SDK 0.16.0 (still in 0.17.0); the server still serves SSE
     fun `legacy sse still works where 0_3 clients expect it, and on its new path`() = runBlocking {
         // This server updates itself. A client configured against the root URL must keep working after
         // an unattended upgrade, or the upgrade is an outage nobody chose.
@@ -278,7 +278,7 @@ class HttpRuntimeTest {
                         val channel = response.bodyAsChannel()
                         var id: String? = null
                         while (id == null) {
-                            val line = channel.readUTF8Line() ?: break
+                            val line = channel.readLine() ?: break
                             id = Regex("sessionId=([0-9a-fA-F-]+)").find(line)?.groupValues?.get(1)
                         }
                         assertNotNull(id, "the endpoint event names the session")
@@ -382,7 +382,7 @@ class HttpRuntimeTest {
                 val channel = response.bodyAsChannel()
                 var found = false
                 while (!found) {
-                    val line = channel.readUTF8Line() ?: break
+                    val line = channel.readLine() ?: break
                     if ("latest_version" in line) found = true
                 }
                 found

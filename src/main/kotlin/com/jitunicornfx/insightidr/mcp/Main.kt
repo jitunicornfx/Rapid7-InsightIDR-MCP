@@ -229,7 +229,7 @@ private fun runServer(transport: Transport, host: String, port: Int, config: Con
     ServerFacts.install(ServerFacts.from(config, httpBindHost = host.takeIf { transport == Transport.HTTP }))
 
     val client = Rapid7Client(config)
-    Runtime.getRuntime().addShutdownHook(Thread { runCatching { client.close() } })
+    Runtime.getRuntime().addShutdownHook(Thread { bestEffort { client.close() } })
 
     // Reap abandoned staged downloads (orphaned .new files) from earlier runs killed mid-update, so
     // they don't pile up beside the JAR. The 0-byte install lock is deliberately not swept.
@@ -348,9 +348,9 @@ private suspend fun autoInstall(config: Config, result: UpdateChecker.Result): U
                         Thread {
                             // First: on Windows the keep-alive holds the staged file open, which
                             // would block the swap's own delete of it.
-                            runCatching { keepAlive.close() }
+                            bestEffort { keepAlive.close() }
                             // Our own marker has to go before anyone can have sole use of the JAR.
-                            runCatching { inUseMarker?.close() }
+                            bestEffort { inUseMarker?.close() }
                             val applied = runCatching {
                                 UpdateInstaller.installStagedAtShutdown(staged, target, outcome.sha256, outcome.replacesSha256)
                             }.getOrDefault(false)
@@ -363,7 +363,7 @@ private suspend fun autoInstall(config: Config, result: UpdateChecker.Result): U
                     // never be applied, and the reported status must not claim otherwise.
                     UpdateStatus.markStagedAppliesOnExit()
                 }.onFailure {
-                    runCatching { keepAlive.close() }
+                    bestEffort { keepAlive.close() }
                     System.err.println(
                         "[insightidr-mcp] Shutting down already; ${outcome.version} remains staged at " +
                             "${outcome.stagedPath} and will not be applied automatically.",

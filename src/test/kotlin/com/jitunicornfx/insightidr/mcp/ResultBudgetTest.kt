@@ -1144,7 +1144,7 @@ class ResultBudgetTest {
                 val case = "limit ${budget.maxChars}, ${straddler.map { "%04x".format(it.code) }} at $at"
                 assertEquals(data, rendered.text, case)
                 assertTrue(lengths!! in rendered.notice!!, "$case: ${rendered.notice}")
-                assertTrue("The response was not JSON." in rendered.notice!!, case)
+                assertTrue("The response was not JSON." in rendered.notice, case)
                 seen += rendered.strategy
             }
         }

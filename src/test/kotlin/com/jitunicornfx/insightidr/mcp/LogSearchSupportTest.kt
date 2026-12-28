@@ -93,7 +93,7 @@ class LogSearchSupportTest {
         )
         for ((name, read) in readers) {
             val before = threads!!.currentThreadAllocatedBytes
-            read(dense)
+            val _ = read(dense) // only what it allocates is measured here; the result was checked above
             val allocated = threads.currentThreadAllocatedBytes - before
             assertTrue(allocated < 64 * 1024, "$name allocated $allocated bytes on a body it does not read")
         }

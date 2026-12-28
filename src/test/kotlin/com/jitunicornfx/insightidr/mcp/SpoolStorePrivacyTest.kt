@@ -353,7 +353,7 @@ class SpoolStorePrivacyTest {
             assertTrue(warnings.none { "could not be made private" in it }, "inheriting was a decision, not a volume ignoring permissions: $warnings")
         } finally {
             // Only needed when the regression is present: give the owner the directory back so cleanup works.
-            runCatching {
+            bestEffort {
                 if (Files.exists(dir)) {
                     Files.getFileAttributeView(dir, AclFileAttributeView::class.java).acl = listOf(
                         AclEntry.newBuilder().setType(AclEntryType.ALLOW).setPrincipal(Files.getOwner(dir))

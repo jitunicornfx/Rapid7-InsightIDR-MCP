@@ -41,8 +41,11 @@ import java.util.concurrent.ConcurrentHashMap
  * Requires the Ktor `SSE` plugin to be installed (done by `mcpStreamableHttp`, which is therefore
  * called first).
  *
- * The SDK deprecated [SseServerTransport] in 0.16.0 in favour of Streamable HTTP. It still works, and
- * clients configured for `/sse` and `/` still depend on it, so it stays until those paths are retired.
+ * The SDK deprecated [SseServerTransport] in 0.16.0 in favour of Streamable HTTP, at WARNING, and 0.17.0
+ * leaves it unchanged (same source, same level; checked 2026-12-28). It still works, and clients
+ * configured for `/sse` and `/` still depend on it, so it stays until those paths are retired. Hence the
+ * `@Suppress("DEPRECATION")` below: deliberate, and on this one function, which exists only to host the
+ * deprecated transport, so that a deprecation anywhere else in the project still warns.
  *
  * Ported from the InsightVM server. Unlike the SDK's `mcp {}` it applies no Host/Origin check of its
  * own — [installTransportSecurity] has already made those checks, ahead of routing, with knowledge of

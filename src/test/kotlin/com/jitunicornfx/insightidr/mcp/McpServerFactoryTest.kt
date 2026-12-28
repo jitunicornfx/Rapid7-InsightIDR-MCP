@@ -8,17 +8,20 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import io.modelcontextprotocol.kotlin.sdk.client.Client
 import io.modelcontextprotocol.kotlin.sdk.types.Implementation
+import io.modelcontextprotocol.kotlin.sdk.types.McpException
+import io.modelcontextprotocol.kotlin.sdk.types.RPCError
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class McpServerFactoryTest {
 
-    @Test
-    fun `buildInsightIdrServer registers the complete tool inventory`() = runBlocking {
+    /** The production server, built over a MockEngine that answers `{}`, with a client connected to it. */
+    private suspend fun connectedClient(): Pair<Client, MockEngine> {
         val engine = MockEngine { respond("{}", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json")) }
         val config = Config(
             apiKey = "test-key",
@@ -34,6 +37,12 @@ class McpServerFactoryTest {
             launch { client.connect(clientTransport) }
             launch { server.createSession(serverTransport) }
         }
+        return client to engine
+    }
+
+    @Test
+    fun `buildInsightIdrServer registers the complete tool inventory`() = runBlocking {
+        val (client, _) = connectedClient()
 
         val tools = client.listTools().tools
         val names = tools.map { it.name }.toSet()
@@ -66,5 +75,30 @@ class McpServerFactoryTest {
         )) {
             assertTrue(probe in names, "missing tool: $probe")
         }
+    }
+
+    /**
+     * A name no tool has is refused by the SDK before any tool code runs. Up to MCP Kotlin SDK 0.16.0
+     * that was a tool result marked isError ("Tool x not found"); since 0.17.0 (#1120) it is the
+     * JSON-RPC error INVALID_PARAMS (-32602), which Client.callTool throws as an McpException. Either
+     * way the client is told and the session lives on: measured on 2026-12-28, this pins the 0.17.0
+     * shape, so an SDK that changes it again fails here rather than in a client.
+     *
+     * The SDK also writes the refusal to stderr at ERROR, with a stack trace, from its Protocol logger.
+     * That logger is left at its level in simplelogger.properties: see the note there.
+     */
+    @Test
+    fun `an unknown tool name is a JSON-RPC error to the client and the session goes on`() = runBlocking {
+        val (client, engine) = connectedClient()
+
+        val refused = assertFailsWith<McpException> { client.callTool("no_such_tool", emptyMap()) }
+
+        assertEquals(RPCError.ErrorCode.INVALID_PARAMS, refused.code)
+        assertEquals("Tool not found: no_such_tool", refused.message)
+        assertTrue(engine.requestHistory.isEmpty(), "nothing may reach the API for a tool that does not exist")
+        // The same session still answers: the refusal closed nothing.
+        assertEquals(146, client.listTools().tools.size)
+        val result = client.callTool("validate_connection", emptyMap())
+        assertTrue(result.isError != true, "a real tool still runs after the refusal: ${result.content}")
     }
 }

@@ -28,6 +28,7 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
@@ -129,7 +130,7 @@ class LogSearchSpoolToolsTest {
         val file = spooled().single()
         val lines = file.readLines().filter { it.isNotBlank() }
         assertEquals(5, lines.size, "every event across all three pages must be written")
-        lines.forEach { JsonCodec.compact.parseToJsonElement(it).jsonObject }
+        lines.forEach { assertIs<JsonObject>(JsonCodec.compact.parseToJsonElement(it), it) }
 
         val text = textOf(result)
         assertTrue(file.path in text, "the summary must name the file")
@@ -229,7 +230,7 @@ class LogSearchSpoolToolsTest {
 
         val lines = spooled().single().readLines().filter { it.isNotBlank() }
         assertEquals(2, lines.size)
-        lines.forEach { JsonCodec.compact.parseToJsonElement(it).jsonObject }
+        lines.forEach { assertIs<JsonObject>(JsonCodec.compact.parseToJsonElement(it), it) }
         assertTrue("could not be read as JSON" in text)
     }
 
@@ -248,7 +249,7 @@ class LogSearchSpoolToolsTest {
 
         val lines = spooled().single().readLines().filter { it.isNotBlank() }
         assertEquals(2, lines.size, "the page before it is on disk, whole")
-        lines.forEach { JsonCodec.compact.parseToJsonElement(it).jsonObject }
+        lines.forEach { assertIs<JsonObject>(JsonCodec.compact.parseToJsonElement(it), it) }
         assertTrue("INCOMPLETE — page 2 was not read: if it is JSON, it holds more than 1000000 values" in text, text)
         assertTrue("(${dense.length} characters)" in text, text)
         assertFalse("could not be read as JSON" in text)

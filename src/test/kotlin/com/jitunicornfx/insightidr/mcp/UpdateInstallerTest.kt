@@ -624,6 +624,12 @@ class UpdateInstallerTest {
         }
     }
 
+    // GlobalScope on purpose, so opted into rather than suppressed. The producer has to outlive the
+    // MockEngine handler, which returns as soon as respond() does, and the handler's own call context
+    // is internal to ktor-client-mock (3.6.3). Launched in runBlocking's scope instead, the test would
+    // also wait for the producer, which the download stops reading part-way - the very thing proved
+    // here - so the test would rest on how ktor cancels an abandoned body (not checked, 2026-12-28).
+    @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
     @Test
     fun `a download is consumed as a stream, so an endless one is abandoned rather than buffered`() = runBlocking {
         // get() reads the whole body into memory before handing back a response, so the size cap only

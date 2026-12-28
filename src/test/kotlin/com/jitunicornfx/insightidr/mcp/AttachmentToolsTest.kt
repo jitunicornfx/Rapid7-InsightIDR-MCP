@@ -59,7 +59,7 @@ class AttachmentToolsTest {
         uploadDir.listFiles()?.forEach { entry ->
             val path = entry.toPath()
             val isLink = runCatching { path.toRealPath() != path.toAbsolutePath().normalize() }.getOrDefault(false)
-            if (isLink) runCatching { Files.delete(path) }
+            if (isLink) bestEffort { Files.delete(path) }
         }
         uploadDir.deleteRecursively()
         outside.deleteRecursively()

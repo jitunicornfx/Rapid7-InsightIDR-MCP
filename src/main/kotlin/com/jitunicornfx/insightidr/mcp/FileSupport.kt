@@ -19,8 +19,25 @@ internal fun sweepOlderThan(dir: File, olderThanMillis: Long, now: Long, matches
         if (!file.isFile || !matches(file.name)) continue
         val lastModified = runCatching { file.lastModified() }.getOrDefault(0L)
         if (lastModified <= 0L) continue
-        if (now - lastModified >= olderThanMillis) runCatching { file.delete() }
+        if (now - lastModified >= olderThanMillis) bestEffort { file.delete() }
     }
+}
+
+/**
+ * Run [block] for its side effect only, discarding both what it returns and anything it throws.
+ *
+ * For clean-up whose failure must not stop the caller and has nothing useful to report: closing a
+ * handle on the way out, deleting a temporary file, re-stamping a modification time. It is exactly
+ * the bare `runCatching { ... }` it replaced, Throwable (CancellationException included) caught as
+ * before. Kotlin 2.5.0 reports an unused `runCatching` result as RETURN_VALUE_NOT_USED: 24 of them
+ * in main and test on 2026-12-28, four shown only once the others were gone. A name says that the
+ * result is dropped on purpose, where a bare `runCatching` cannot be told apart from a forgotten
+ * `.getOrThrow()`.
+ *
+ * Not for a call whose failure the caller has to act on: keep that `runCatching` and use its result.
+ */
+internal inline fun <T> bestEffort(block: () -> T) {
+    val _ = runCatching(block)
 }
 
 /** Lower-case hex, the form GitHub publishes its `sha256:` asset digests in. */

@@ -35,7 +35,7 @@ class ResultBudgetDensityTest {
         val rendered = renderWithinBudget(body, ResultBudget(maxChars = 4_000, parseCeilingValues = 1_000), ok = true)
 
         assertTrue(notParsed(1_000) in rendered.notice!!, rendered.notice)
-        assertFalse("as JSON it holds" in rendered.notice!!, rendered.notice)
+        assertFalse("as JSON it holds" in rendered.notice, rendered.notice)
     }
 
     /** 15,999,999 characters, one under the character ceiling: eight million values. */
@@ -105,10 +105,10 @@ class ResultBudgetDensityTest {
         assertEquals(asText.text, rendered.text)
         assertEquals(BudgetStrategy.LINE_CUT, rendered.strategy)
         // One line of the notice differs, and it is the one that says why.
-        assertEquals(asText.notice!!.replace(tooLong, notParsed(1_000)), rendered.notice)
+        assertEquals(asText.notice.replace(tooLong, notParsed(1_000)), rendered.notice)
         assertFalse("The response was not JSON." in rendered.notice!!, "nobody read it to find out")
-        assertFalse("no top-level array to trim" in rendered.notice!!, "it has one, and it was never looked for")
-        assertFalse("too large to parse" in rendered.notice!!, "it is a thousandth of the length that would be")
+        assertFalse("no top-level array to trim" in rendered.notice, "it has one, and it was never looked for")
+        assertFalse("too large to parse" in rendered.notice, "it is a thousandth of the length that would be")
     }
 
     @Test

@@ -157,7 +157,7 @@ object UpdateInstaller {
             file.close()
             null
         } else {
-            AutoCloseable { runCatching { file.close() } }
+            AutoCloseable { bestEffort { file.close() } }
         }
     }.getOrNull()
 
@@ -334,7 +334,7 @@ object UpdateInstaller {
      */
     internal fun touchStaged(staged: File, now: Long = System.currentTimeMillis()): Boolean {
         if (!staged.isFile) return false
-        runCatching { staged.setLastModified(now) }
+        bestEffort { staged.setLastModified(now) }
         return true
     }
 
@@ -374,7 +374,7 @@ object UpdateInstaller {
         scheduler.scheduleWithFixedDelay(
             {
                 if (!touchStaged(staged) && reported.compareAndSet(false, true)) {
-                    runCatching(onLost)
+                    bestEffort(onLost)
                     scheduler.shutdown()
                 }
             },
@@ -387,8 +387,8 @@ object UpdateInstaller {
             // Wait for a tick that is already running. Without this, close() can return while the
             // heartbeat is still about to re-stamp the file - and what follows close() is the
             // shutdown swap, which overwrites and deletes it.
-            runCatching { scheduler.awaitTermination(HEARTBEAT_STOP_WAIT_MILLIS, TimeUnit.MILLISECONDS) }
-            runCatching { pinned?.close() }
+            bestEffort { scheduler.awaitTermination(HEARTBEAT_STOP_WAIT_MILLIS, TimeUnit.MILLISECONDS) }
+            bestEffort { pinned?.close() }
         }
     }
 
@@ -485,7 +485,7 @@ object UpdateInstaller {
             }
             out.flush()
             // On disk, not merely in the page cache, before anything is renamed over the JAR.
-            runCatching { file.fd.sync() }
+            bestEffort { file.fd.sync() }
         }
         if (written != asset.sizeBytes) return null
         return digest.digest().toHex()
@@ -562,8 +562,8 @@ object UpdateInstaller {
         val wrote = writeOver(staged, target)
         // Trust nothing: confirm the bytes now on disk are exactly what was verified.
         if (wrote && sha256Of(target) == expectedSha256) {
-            runCatching { backup.delete() }
-            runCatching { staged.delete() }
+            bestEffort { backup.delete() }
+            bestEffort { staged.delete() }
             return true
         }
 
@@ -577,7 +577,7 @@ object UpdateInstaller {
                 "[insightidr-mcp] Could not write to ${target.name}, so the update was not applied. The installed " +
                     "JAR is unchanged. Check that it is not read-only or held open by another program.",
             )
-            runCatching { backup.delete() }
+            bestEffort { backup.delete() }
             return false
         }
 
@@ -648,7 +648,7 @@ object UpdateInstaller {
         }.getOrNull()?.toFile() ?: return Outcome.Failed("could not create a staging file next to ${target.name}")
 
         fun fail(reason: String): Outcome {
-            runCatching { staged.delete() }
+            bestEffort { staged.delete() }
             return Outcome.Failed(reason)
         }
 
@@ -679,7 +679,7 @@ object UpdateInstaller {
                 Outcome.Staged(version, staged.absolutePath, asset.sha256, replacesSha256 = sha256Of(target))
             }
         } catch (e: Throwable) {
-            runCatching { staged.delete() }
+            bestEffort { staged.delete() }
             throw e
         }
     }
@@ -709,12 +709,12 @@ object UpdateInstaller {
         val onDisk = sha256Of(staged)
         if (onDisk == null || !onDisk.equals(expectedSha256, ignoreCase = true)) {
             System.err.println("[insightidr-mcp] Staged update no longer matches its verified digest; discarding it.")
-            runCatching { staged.delete() }
+            bestEffort { staged.delete() }
             return false
         }
         if (!looksLikeServerJar(staged)) {
             System.err.println("[insightidr-mcp] Staged update is not a valid server JAR; discarding it.")
-            runCatching { staged.delete() }
+            bestEffort { staged.delete() }
             return false
         }
         // Only swap when no other process from this JAR is mid-install. Anything other than a clean
@@ -730,7 +730,7 @@ object UpdateInstaller {
                             "[insightidr-mcp] ${target.name} has changed since this update was staged (another " +
                                 "instance updated it), so the staged copy is stale and was discarded.",
                         )
-                        runCatching { staged.delete() }
+                        bestEffort { staged.delete() }
                         false
                     }
 

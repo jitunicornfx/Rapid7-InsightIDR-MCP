@@ -354,7 +354,9 @@ internal fun JsonObject.sequenceNumberOrNull(): String? {
     // A rounded number is still nothing but digits, so the check above cannot see one. What can be
     // seen is how it arrived: as a JSON number of more digits than a double carries exactly, it
     // may have been rounded on the way, and only a string is known to be the digits the API wrote.
-    val arrivedAsString = (sent as? kotlinx.serialization.json.JsonPrimitive)?.isString == true
+    // `digits` is not null only when `sent` is a JsonPrimitive, and the require above has made the
+    // compiler see that: `sent` is smart-cast here, and a second cast is reported as USELESS_CAST.
+    val arrivedAsString = sent.isString
     require(arrivedAsString || digits.length <= MAX_EXACT_NUMBER_DIGITS) {
         "'sequence_number' arrived as a JSON number too long to be sure it was not rounded on the way. " +
             "Pass the event's sequence_number_str as a string."

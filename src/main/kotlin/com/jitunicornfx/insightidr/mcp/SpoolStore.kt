@@ -159,7 +159,7 @@ class SpoolStore internal constructor(
                 e,
             )
         }
-        runCatching { Files.deleteIfExists(probe) }
+        bestEffort { Files.deleteIfExists(probe) }
         return dir
     }
 
@@ -259,7 +259,7 @@ class SpoolStore internal constructor(
     private fun writeReadmeOnce() {
         val readme = directory.resolve(README_NAME)
         if (Files.exists(readme)) return
-        runCatching { writePrivate(readme, README_TEXT) }
+        bestEffort { writePrivate(readme, README_TEXT) }
     }
 
     /**
