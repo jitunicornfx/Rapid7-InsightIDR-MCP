@@ -15,6 +15,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
@@ -25,6 +26,7 @@ import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.Properties
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipFile
 
@@ -45,7 +47,8 @@ import java.util.zip.ZipFile
  *  - **No credentials are ever sent.** The InsightIDR API key must never leave Rapid7 hosts, and the
  *    releases endpoint is public, so this uses its own unauthenticated client.
  *  - **The payload must be a real JAR** containing this server's entry point before it replaces
- *    anything, so a valid-hash-but-wrong-artifact swap cannot brick the install.
+ *    anything, so a valid-hash-but-wrong-artifact swap cannot brick the install, and it must report
+ *    itself as the version the release tag promised ([embeddedVersion]).
  *  - **Nothing throws.** Every failure degrades to an [Outcome] describing what happened.
  *
  * ## Residual risk (deliberately documented, not solved here)
@@ -136,6 +139,30 @@ object UpdateInstaller {
     const val IN_USE_SUFFIX = ".inuse"
 
     /**
+     * Longest [markInUse] waits for a sibling's in-place rewrite to finish. The rewrite holds the
+     * marker exclusively for one backup copy, one write and a few SHA-256 passes of a ~19 MB JAR, about
+     * a second (estimated, not measured); this leaves room for a slow disk or an antivirus scan.
+     */
+    const val IN_USE_WAIT_MILLIS = 30_000L
+
+    /** Pause between [markInUse]'s attempts while a sibling holds the marker exclusively. */
+    private const val IN_USE_RETRY_MILLIS = 100L
+
+    /**
+     * Open the in-use marker beside [target]: read-write, creating it, or - when it exists but this
+     * account may not write it (another OS user made it) - read-only, which is still enough for a
+     * SHARED lock. Null when neither works.
+     */
+    private fun openMarker(marker: File, allowReadOnly: Boolean): RandomAccessFile? =
+        try {
+            RandomAccessFile(marker, "rw")
+        } catch (e: FileNotFoundException) {
+            if (allowReadOnly && marker.isFile) runCatching { RandomAccessFile(marker, "r") }.getOrNull() else null
+        } catch (e: SecurityException) {
+            null
+        }
+
+    /**
      * Declare that this process is running from [target], until the returned handle is closed.
      *
      * Where the JAR cannot be swapped atomically (Windows), an update is applied by rewriting its bytes
@@ -145,32 +172,88 @@ object UpdateInstaller {
      * in the middle of someone's investigation. So every server holds a SHARED lock on a sidecar, and
      * the rewrite only happens when it can take that lock EXCLUSIVELY, i.e. when nobody else is running
      * ([withSoleUse]). The file is 0 bytes and is never deleted, for the reasons given at
-     * [withInstallLock]. Returns null if the marker could not be taken, which only costs the protection.
+     * [withInstallLock].
+     *
+     * The only exclusive holder is a sibling's [withSoleUse], i.e. a rewrite in progress. A server
+     * that starts at that moment retries every 100 ms for up to [waitMillis], and if it had to wait
+     * at all it says so on stderr: the JAR it started from was being replaced, so it should be
+     * restarted. Until 2026-12-28 it tried once and went on WITHOUT a marker for the rest of its
+     * life, so a later sibling's swap could rewrite the JAR underneath it.
+     *
+     * Returns null if the marker could not be taken - the file cannot be opened at all, this JVM
+     * already holds a lock on it, or the rewrite outlasted [waitMillis] (said on stderr). That only
+     * costs the protection.
      *
      * Keep a strong reference to the result: an unreachable RandomAccessFile is closed by its cleaner,
      * and the lock goes with it.
      */
-    internal fun markInUse(target: File): AutoCloseable? = runCatching {
-        val file = RandomAccessFile(File(target.parentFile, target.name + IN_USE_SUFFIX), "rw")
-        val lock = runCatching { file.channel.tryLock(0, Long.MAX_VALUE, true) }.getOrNull()
-        if (lock == null) {
-            file.close()
-            null
-        } else {
-            AutoCloseable { bestEffort { file.close() } }
+    internal fun markInUse(
+        target: File,
+        waitMillis: Long = IN_USE_WAIT_MILLIS,
+        log: (String) -> Unit = { System.err.println(it) },
+    ): AutoCloseable? {
+        val file = openMarker(File(target.parentFile, target.name + IN_USE_SUFFIX), allowReadOnly = true)
+            ?: return null
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMillis)
+        var waited = false
+        while (true) {
+            val lock = try {
+                file.channel.tryLock(0, Long.MAX_VALUE, true)
+            } catch (e: OverlappingFileLockException) {
+                bestEffort { file.close() }
+                return null // this JVM already holds it; nothing another process does will change that
+            } catch (e: Exception) {
+                bestEffort { file.close() }
+                return null // an I/O error, or a channel the lock cannot be taken on
+            }
+            if (lock != null) {
+                if (waited) {
+                    log(
+                        "[insightidr-mcp] Another server was updating ${target.name} while this one started. " +
+                            "Restart this server so that it runs the updated JAR from a consistent copy.",
+                    )
+                }
+                return AutoCloseable { bestEffort { file.close() } }
+            }
+            if (System.nanoTime() - deadline >= 0) {
+                bestEffort { file.close() }
+                log(
+                    "[insightidr-mcp] WARNING: ${target.name} stayed locked by another server's update for " +
+                        "${waitMillis / 1000} s, so this server runs without its in-use marker and a later " +
+                        "update may rewrite the JAR underneath it. Restart it once the update has finished.",
+                )
+                return null
+            }
+            waited = true
+            try {
+                Thread.sleep(IN_USE_RETRY_MILLIS)
+            } catch (e: InterruptedException) {
+                bestEffort { file.close() }
+                Thread.currentThread().interrupt()
+                return null
+            }
         }
-    }.getOrNull()
+    }
 
     /**
-     * Run [block] only if no OTHER process holds [markInUse] on [target]; null if one does. This
-     * process must have closed its own marker first. The exclusive lock is held for the whole of
-     * [block], so a server starting meanwhile cannot take its marker until the rewrite is over.
+     * Run [block] only if no OTHER process holds [markInUse] on [target]; null if one does, or if
+     * that cannot be ruled out. This process must have closed its own marker first. The exclusive
+     * lock is held for the whole of [block]; a server starting meanwhile waits for it in [markInUse].
+     *
+     * A marker that EXISTS but cannot be opened read-write - another OS user created it, and this
+     * one may write the JAR but not the marker - is treated as "maybe in use": null. Only a marker
+     * that does not exist and cannot be made (a directory this account cannot create files in) lets
+     * [block] run unchecked, since then nobody else can have made one either. Until 2026-12-28 any
+     * failure to open it ran [block], rewriting a shared JAR under another user's running server.
      */
     internal inline fun <T> withSoleUse(target: File, block: () -> T): T? {
+        val marker = File(target.parentFile, target.name + IN_USE_SUFFIX)
         val file = try {
-            RandomAccessFile(File(target.parentFile, target.name + IN_USE_SUFFIX), "rw")
+            RandomAccessFile(marker, "rw")
         } catch (e: IOException) {
-            return block() // no marker file can be made here, so nobody else has one either
+            return if (marker.exists()) null else block()
+        } catch (e: SecurityException) {
+            return null
         }
         try {
             val lock = try {
@@ -405,6 +488,36 @@ object UpdateInstaller {
         }
     }.getOrDefault(false)
 
+    /** Largest build-info entry read from a downloaded JAR. The real one is a few hundred bytes. */
+    private const val MAX_BUILD_INFO_BYTES = 16 * 1024
+
+    /**
+     * The version [file] reports about itself in its generated build-info resource
+     * ([BuildInfo.RESOURCE_PATH]), validated by [BuildInfo.parse]; null when the JAR has no such
+     * entry or it does not hold a valid version.
+     *
+     * The release TAG is what made an update count as newer, but nothing tied the attached JAR to
+     * it: a `-all.jar` built before the version bump, or an older one uploaded by mistake, was
+     * installed and announced as the tag's version. After the restart the server reported the old
+     * version, saw the tag as newer again, and reinstalled the same bytes on every start - or, for a
+     * stale artifact, silently downgraded. Every release JAR from 0.4.0 on carries the entry (checked
+     * 2026-12-28 against the 0.4.0, 0.4.1 and 0.4.2 jars).
+     */
+    internal fun embeddedVersion(file: File): String? = runCatching {
+        ZipFile(file).use { zip ->
+            // ZIP entry names have no leading slash; the classpath resource path does.
+            val entry = zip.getEntry(BuildInfo.RESOURCE_PATH.removePrefix("/")) ?: return@use null
+            val bytes = zip.getInputStream(entry).use { it.readNBytes(MAX_BUILD_INFO_BYTES + 1) }
+            if (bytes.size > MAX_BUILD_INFO_BYTES) return@use null
+            val props = Properties().apply { load(bytes.inputStream().reader(Charsets.UTF_8)) }
+            BuildInfo.parse(props).takeIf { it.fromGeneratedResource }?.version
+        }
+    }.getOrNull()
+
+    /** Whether [file]'s [embeddedVersion] is [version]: the same release, `+build` metadata aside. */
+    internal fun reportsVersion(file: File, version: String): Boolean =
+        embeddedVersion(file)?.let { UpdateChecker.compareVersions(it, version) == 0 } ?: false
+
     /**
      * Download [asset], following GitHub's CDN redirect by hand with a host allow-list at every hop,
      * and write it to [destination]. Returns the SHA-256 of the bytes actually written, or null on
@@ -526,9 +639,13 @@ object UpdateInstaller {
      * Overwrite [target]'s contents in place from [staged], keeping a backup so a partial write can
      * be rolled back.
      *
-     * This is the Windows path and is intended for **JVM shutdown**, once class loading has settled:
-     * rewriting the bytes of a JAR a running JVM has open can otherwise break lazily-loaded classes.
-     * Returns true only when the new contents are fully in place.
+     * This is the Windows path and is intended for **JVM shutdown**, as the very last step: rewriting
+     * the bytes of a JAR a running JVM has open breaks any class it loads from it afterwards (the JDK
+     * keeps the old central directory and reads the new bytes at old offsets). Nothing in the JVM
+     * makes that moment safe by itself - shutdown hooks run concurrently, in no set order - so the
+     * caller must order it: Main's [ShutdownSequence] runs it only after the HTTP engine has stopped,
+     * the transport's own teardown has finished and the client is closed. Returns true only when the
+     * new contents are fully in place.
      */
     internal fun overwriteInPlace(staged: File, target: File, expectedSha256: String): Boolean {
         val backup = File(target.parentFile, target.name + BACKUP_SUFFIX)
@@ -641,6 +758,16 @@ object UpdateInstaller {
         target: File,
         engine: HttpClientEngine?,
     ): Outcome {
+        // The JAR on disk is already this release (a sibling installed it since this server started,
+        // and a restart has not happened yet). Downloading ~19 MB to write the same bytes again is
+        // pointless; the release is installed, and the restart is still what runs it.
+        if (sha256Of(target).equals(asset.sha256, ignoreCase = true)) {
+            return if (reportsVersion(target, version)) {
+                Outcome.Installed(version, target.absolutePath)
+            } else {
+                Outcome.Failed(versionMismatch(version))
+            }
+        }
         // A unique staging file, created exclusively: two processes can never share one, and a
         // pre-existing file left by someone else is never adopted or deleted.
         val staged = runCatching {
@@ -669,6 +796,7 @@ object UpdateInstaller {
             if (!looksLikeServerJar(staged)) {
                 return fail("downloaded $version is not a valid server JAR — refusing to install")
             }
+            if (!reportsVersion(staged, version)) return fail(versionMismatch(version))
 
             // createTempFile makes the staged file rw------- on POSIX, and the move would carry that
             // mode onto the installed JAR: the next user to launch it gets "Unable to access jarfile".
@@ -685,8 +813,36 @@ object UpdateInstaller {
     }
 
     /**
-     * Complete a [Outcome.Staged] install as the JVM exits, when overwriting the JAR in place is
-     * safe because class loading is finished. Best-effort, but never silent: an update that was
+     * The [Outcome.Failed] reason for a JAR that does not report itself as [version]. Fixed text: the
+     * embedded value is remote content, and a Failed reason never carries any.
+     */
+    private fun versionMismatch(version: String) =
+        "the $version release JAR reports a different version, or none — refusing to install"
+
+    /**
+     * Classes [installStagedAtShutdown] may need once the JAR is being rewritten, loaded while it is
+     * still intact. Anything loaded later comes from the new bytes through the old central directory
+     * and fails. Most of the path has already run by then (hashing, the backup copy), so this is
+     * insurance for what runs only after the write; `UpdateInstallerTest` checks every name resolves.
+     */
+    internal val SWAP_PATH_CLASSES = listOf(
+        "com.jitunicornfx.insightidr.mcp.UpdateInstaller\$LockResult\$Acquired",
+        "com.jitunicornfx.insightidr.mcp.UpdateInstaller\$LockResult\$Contended",
+        "com.jitunicornfx.insightidr.mcp.UpdateInstaller\$LockResult\$Unavailable",
+        "kotlin.io.ByteStreamsKt",
+        "kotlin.io.CloseableKt",
+        "kotlin.io.FilesKt",
+    )
+
+    /** Load [SWAP_PATH_CLASSES]. Best-effort: a missing one costs only the insurance. */
+    private fun preloadSwapPath() {
+        val loader = UpdateInstaller::class.java.classLoader
+        SWAP_PATH_CLASSES.forEach { name -> bestEffort { Class.forName(name, true, loader) } }
+    }
+
+    /**
+     * Complete a [Outcome.Staged] install as the JVM exits. The caller must make this the last thing
+     * the process does (see [overwriteInPlace]). Best-effort, but never silent: an update that was
      * promised and then not applied is said so on stderr, since nothing else will ever mention it.
      */
     fun installStagedAtShutdown(
@@ -694,8 +850,11 @@ object UpdateInstaller {
         target: File,
         expectedSha256: String,
         /** [Outcome.Staged.replacesSha256]: what the installed JAR was when this update was staged. */
-        replacesSha256: String? = null,
+        replacesSha256: String?,
+        /** [Outcome.Staged.version]: what the staged JAR must report itself as. */
+        expectedVersion: String,
     ): Boolean {
+        preloadSwapPath()
         if (!staged.isFile) {
             System.err.println(
                 "[insightidr-mcp] The staged update is no longer on disk, so nothing was applied. " +
@@ -714,6 +873,13 @@ object UpdateInstaller {
         }
         if (!looksLikeServerJar(staged)) {
             System.err.println("[insightidr-mcp] Staged update is not a valid server JAR; discarding it.")
+            bestEffort { staged.delete() }
+            return false
+        }
+        // Checked at download time already, and the digest above pins the bytes, so this cannot fail
+        // for a file staged by install(). Repeated because this function can be handed any file.
+        if (!reportsVersion(staged, expectedVersion)) {
+            System.err.println("[insightidr-mcp] Staged update does not report itself as $expectedVersion; discarding it.")
             bestEffort { staged.delete() }
             return false
         }
@@ -736,8 +902,9 @@ object UpdateInstaller {
 
                     else -> withSoleUse(target) { overwriteInPlace(staged, target, expectedSha256) } ?: run {
                         System.err.println(
-                            "[insightidr-mcp] Other servers are still running from ${target.name}, so it was not " +
-                                "rewritten underneath them. The update will be fetched again on a later start.",
+                            "[insightidr-mcp] Other servers may still be running from ${target.name} (or its " +
+                                "${IN_USE_SUFFIX} marker could not be checked), so it was not rewritten underneath " +
+                                "them. The update will be fetched again on a later start.",
                         )
                         false
                     }

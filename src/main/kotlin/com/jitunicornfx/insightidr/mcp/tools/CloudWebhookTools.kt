@@ -10,6 +10,15 @@ import kotlinx.serialization.json.put
 
 private const val CLOUDHOOK_STATUS = "The RRN of the cloud webhook."
 
+// Why the two update tools are annotated destructive although this project otherwise keeps that for
+// delete/remove (README, Design notes) plus a few recorded exceptions: they do not add to what exists,
+// they OVERWRITE where a live stream of alert data goes (`url`) and how its receiver authenticates
+// (the OAuth config). MCP reserves destructiveHint=false for updates that are only additive, and data
+// already sent to a changed URL cannot be called back. This is annotation accuracy, not an
+// exfiltration defence: create_cloud_webhook (additive, so rightly non-destructive) followed by
+// test_cloud_webhook or replay_cloud_webhook_events, or the Log Search notification-target tools,
+// open the same outbound route with no destructive tool involved.
+
 /**
  * The fields of a webhook validation configuration, per the v1 spec's `OAuthConfig*Request` schemas.
  *
@@ -77,7 +86,10 @@ fun Server.registerCloudWebhookTools(client: Rapid7Client) {
 
     apiTool(
         name = "update_cloud_webhook",
-        description = "Update a cloud webhook's name and/or URL (API v1).",
+        description = "Update a cloud webhook's name and/or URL (API v1). Supply at least one of them. A new " +
+            "URL redirects every event the webhook sends from then on.",
+        // Overwrites the destination of a live data stream: see the note at the top of this file.
+        destructive = true,
         inputSchema = toolSchema("webhook_rrn") {
             stringParam("webhook_rrn", CLOUDHOOK_STATUS)
             stringParam("name", "New name.")
@@ -89,6 +101,9 @@ fun Server.registerCloudWebhookTools(client: Rapid7Client) {
             putOpt("name", args.stringOrNull("name"))
             putOpt("url", args.stringOrNull("url"))
         }
+        // Refused here rather than sent as PATCH {}: there is nothing to change, and what the API does
+        // with an empty patch is unverified.
+        require(body.isNotEmpty()) { "Supply at least one of 'name' or 'url' to change." }
         client.requestV1(HttpMethod.Patch, "/idr/v1/cloud-webhooks/${seg(rrn)}", jsonBody = body).toToolResult()
     }
 
@@ -167,6 +182,9 @@ fun Server.registerCloudWebhookTools(client: Rapid7Client) {
     apiTool(
         name = "update_cloud_webhook_validation",
         description = "Update the validation configuration of a cloud webhook (API v1). The config is required.",
+        // Overwrites how the receiver of a live data stream authenticates: see the note at the top of
+        // this file.
+        destructive = true,
         inputSchema = toolSchema("webhook_rrn", "validation_config") {
             stringParam("webhook_rrn", CLOUDHOOK_STATUS)
             objectParam(

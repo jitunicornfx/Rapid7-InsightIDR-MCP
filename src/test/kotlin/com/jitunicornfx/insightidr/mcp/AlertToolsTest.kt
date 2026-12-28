@@ -1,6 +1,10 @@
 package com.jitunicornfx.insightidr.mcp
 
+import com.jitunicornfx.insightidr.mcp.testutil.parseEnvelope
 import com.jitunicornfx.insightidr.mcp.tools.PROCESS_TREE_NOT_GENERATED_NOTE
+import com.jitunicornfx.insightidr.mcp.tools.REGION_FAILURES_CHANGE_NOTE
+import com.jitunicornfx.insightidr.mcp.tools.REGION_FAILURES_NOTE
+import com.jitunicornfx.insightidr.mcp.tools.hasRegionFailures
 import com.jitunicornfx.insightidr.mcp.tools.registerAlertActionTools
 import com.jitunicornfx.insightidr.mcp.tools.registerAlertProcessTreeTools
 import com.jitunicornfx.insightidr.mcp.tools.registerAlertTools
@@ -14,6 +18,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class AlertToolsTest {
@@ -337,5 +342,108 @@ class AlertToolsTest {
         val result = h.call("get_alert", mapOf("alert_rrn" to ".."))
         assertTrue(result.isError == true, "a '..' rrn must be refused, not routed")
         assertEquals(0, h.requests.size, "no request may be sent to a traversed endpoint")
+    }
+
+    @Test
+    fun `the tool that changes every alert a search matches is annotated destructive`() = runBlocking {
+        val tools = harness().tools().associateBy { it.name }
+        val destructive = tools.mapValues { it.value.annotations?.destructiveHint }
+
+        // patch_alerts overwrites status, disposition, assignee... on an unbounded set: the alert-side
+        // twin of bulk_close_investigations, and annotated the same way.
+        assertEquals(true, destructive["patch_alerts"])
+        assertTrue("EVERY alert" in tools.getValue("patch_alerts").description.orEmpty())
+        // One alert, reversible: stays non-destructive, as single-investigation changes do.
+        assertEquals(false, destructive["patch_alert"])
+        // Creates a new investigation; whether it moves alerts out of another one is unverified.
+        assertEquals(false, destructive["investigate_alerts"])
+        // Read-only tools carry no destructive hint at all.
+        assertNull(destructive["search_alerts"])
+        assertNull(destructive["get_alert"])
+    }
+
+    @Test
+    fun `the process-tree tools are not annotated read-only, because force_refresh generates trees the tenant keeps`() = runBlocking {
+        val tools = harness().tools().associateBy { it.name }
+        for (name in listOf("get_alert_process_tree", "get_alert_process_trees")) {
+            val annotations = tools.getValue(name).annotations
+            assertEquals(false, annotations?.readOnlyHint, name)
+            assertEquals(false, annotations?.destructiveHint, "$name only adds a derived cache")
+        }
+    }
+
+    private val regionFailure = """{"region":"eu","message":"timeout"}"""
+
+    @Test
+    fun `a partial failure across regions is said to be one, after the envelope`() = runBlocking {
+        // The spec: "The presence of items in this field indicates partial failure". An empty alerts list
+        // beside it is not "no alerts matched".
+        val body = """{"alerts":[],"region_failures":[$regionFailure],"metadata":{"total_items":0}}"""
+        val h = harness(body = body)
+        val reads = listOf(
+            "search_alerts" to mapOf("search" to minimalSearch),
+            "get_alerts_by_rrn" to mapOf("rrns" to listOf("rrnA")),
+            "generate_alert_report" to mapOf("search" to minimalSearch),
+            "get_alert_field_values" to mapOf("field_id" to "alert.name"),
+            "list_alert_fields" to emptyMap(),
+            "list_alert_actions" to emptyMap(),
+            "get_alert_action_result" to mapOf("action_rrn" to "rrnX"),
+            "get_alert_action_tasks" to mapOf("action_rrn" to "rrnX"),
+        )
+        for ((tool, args) in reads) {
+            val text = textOf(h.call(tool, args))
+            val envelope = parseEnvelope(text)
+            assertTrue("$NOTICE_TAG $REGION_FAILURES_NOTE" in envelope.after, "$tool: the note is the server's, outside the data: $text")
+            assertFalse(REGION_FAILURES_CHANGE_NOTE in text, tool)
+        }
+    }
+
+    @Test
+    fun `a bulk change that reports region failures is not said to have reached every alert`() = runBlocking {
+        val h = harness(
+            status = io.ktor.http.HttpStatusCode.Accepted,
+            body = """{"action_rrn":"rrn:action","region_failures":[$regionFailure]}""",
+        )
+        val patched = textOf(
+            h.call("patch_alerts", mapOf("search" to minimalSearch, "patch" to mapOf("status" to mapOf("value" to "CLOSED")))),
+        )
+        assertTrue("$NOTICE_TAG $REGION_FAILURES_CHANGE_NOTE" in patched, patched)
+        val investigated = textOf(
+            h.call(
+                "investigate_alerts",
+                mapOf(
+                    "organization_id" to "org", "title" to "t", "disposition" to "BENIGN",
+                    "status" to "OPEN", "search" to minimalSearch,
+                ),
+            ),
+        )
+        assertTrue("$NOTICE_TAG $REGION_FAILURES_CHANGE_NOTE" in investigated, investigated)
+    }
+
+    @Test
+    fun `no partial-failure note without a non-empty top-level region_failures array`() = runBlocking {
+        val none = listOf(
+            """{"alerts":[],"region_failures":[]}""",
+            """{"alerts":[], "region_failures" : [ ] }""",
+            """{"alerts":[]}""",
+            // An alert's own field of that name is not the response reporting a failure.
+            """{"alerts":[{"rrn":"a","region_failures":[$regionFailure]}]}""",
+            """["region_failures",[1]]""",
+        )
+        for (body in none) {
+            val text = textOf(harness(body = body).call("search_alerts", mapOf("search" to minimalSearch)))
+            assertFalse(REGION_FAILURES_NOTE in text, "$body: $text")
+        }
+        // Not on an error: that is reported as one already.
+        val error = harness(status = io.ktor.http.HttpStatusCode.InternalServerError, body = """{"region_failures":[$regionFailure]}""")
+        assertFalse(REGION_FAILURES_NOTE in textOf(error.call("search_alerts", mapOf("search" to minimalSearch))))
+    }
+
+    @Test
+    fun `region failures are found with whitespace around the array and not in a body that is not JSON`() {
+        assertTrue(hasRegionFailures("{\"region_failures\" :\n [ {\"region\":\"eu\"} ]}"))
+        assertTrue(hasRegionFailures("""{"a":1,"region_failures":["eu"]}"""))
+        assertFalse(hasRegionFailures("""{"region_failures":[{"region":"eu"}"""), "cut off: not JSON")
+        assertFalse(hasRegionFailures("<html>\"region_failures\":[1]</html>"))
     }
 }

@@ -111,6 +111,40 @@ class MainTest {
     }
 
     @Test
+    fun `a port the engine cannot bind is a usage error, before anything starts`() {
+        // Unchecked, 70000 got as far as the bind, after every startup step, and ended in a stack trace.
+        for (bad in listOf("0", "70000", "-1", "65536")) {
+            val captured = Captured()
+            val result = commandCapturing(captured, withToken).test(listOf("--http", "--port=$bad"))
+            assertTrue(result.statusCode != 0, "--port $bad: ${result.output}")
+            assertTrue("--port" in result.output, "name the option: ${result.output}")
+            assertNull(captured.transport, "nothing may start on --port $bad")
+        }
+        for (good in listOf(1, 65_535)) {
+            val captured = Captured()
+            assertEquals(0, commandCapturing(captured, withToken).test(listOf("--http", "--port=$good")).statusCode)
+            assertEquals(good, captured.port)
+        }
+    }
+
+    @Test
+    fun `a trusted proxy without a token is refused even on loopback`() {
+        // Through a proxy, a 127.0.0.1 bind is reachable from wherever the proxy is.
+        val proxied = fakeConfig.copy(httpTrustedProxies = listOf("127.0.0.1"))
+        val captured = Captured()
+        val result = commandCapturing(captured, proxied).test("--http --host 127.0.0.1")
+        assertEquals(EXIT_REFUSED_UNSAFE, result.statusCode, result.output)
+        assertNull(captured.transport)
+        assertTrue(Config.ENV_HTTP_TOKEN in result.output && Config.ENV_HTTP_TRUSTED_PROXIES in result.output, result.output)
+
+        val withBoth = Captured()
+        assertEquals(0, commandCapturing(withBoth, proxied.copy(httpAuthToken = "0123456789abcdef-token")).test("--http").statusCode)
+        assertEquals(Transport.HTTP, withBoth.transport)
+        // Stdio has no HTTP to proxy.
+        assertNull(unauthenticatedExposure(Transport.STDIO, "127.0.0.1", proxied))
+    }
+
+    @Test
     fun `http with host and port is parsed and dispatched`() {
         val captured = Captured()
         val result = commandCapturing(captured, withToken).test("--http --host 1.2.3.4 --port 9999")

@@ -1,7 +1,16 @@
 package com.jitunicornfx.insightidr.mcp
 
+import com.jitunicornfx.insightidr.mcp.testutil.InMemoryTransport
 import com.jitunicornfx.insightidr.mcp.tools.registerLogSearchDetectionRuleTools
+import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.respond
 import io.ktor.http.HttpMethod
+import io.ktor.http.HttpStatusCode
+import io.modelcontextprotocol.kotlin.sdk.client.Client
+import io.modelcontextprotocol.kotlin.sdk.types.Implementation
+import io.modelcontextprotocol.kotlin.sdk.types.Tool
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -184,5 +193,42 @@ class LogSearchDetectionRuleToolsTest {
         val h = harness()
         val result = h.call("logsearch_create_detection_rule", emptyMap())
         assertTrue(result.isError == true)
+    }
+
+    /** Every tool the server registers, as a client lists them. */
+    private fun allTools(): List<Tool> = runBlocking {
+        val config = Config("k", Region.US, "https://us.api.insight.rapid7.com", 60_000)
+        val server = buildInsightIdrServer(Rapid7Client(config, MockEngine { respond("{}", HttpStatusCode.OK) }))
+        val (clientTransport, serverTransport) = InMemoryTransport.createLinkedPair()
+        val client = Client(Implementation("test-client", "1.0"))
+        coroutineScope {
+            launch { client.connect(clientTransport) }
+            launch { server.createSession(serverTransport) }
+        }
+        client.listTools().tools
+    }
+
+    @Test
+    fun `every tool that replaces or deletes is annotated destructive, across the whole registry`() {
+        // A PUT replacement loses what the object held before, as a delete does. Through 0.4.6 the seven
+        // logsearch_replace_* tools advertised destructiveHint=false ("additive only"), unlike
+        // replace_community_threat_indicators, so a client that confirms destructive tools did not
+        // confirm them. Matched on the name, so a replace_ or delete_ tool added later is held to it.
+        val annotations = allTools().associate { it.name to it.annotations?.destructiveHint }
+        val overwriting = annotations.keys.filter { "replace_" in it || "delete_" in it }
+        assertEquals(7, overwriting.count { it.startsWith("logsearch_replace_") }, "$overwriting")
+        assertEquals(emptyList(), overwriting.filter { annotations[it] != true }, "not annotated destructive")
+        // Named "update", but a PUT of the whole variable.
+        assertEquals(true, annotations["logsearch_update_variable"])
+        // The PATCH tools change one object in place and stay non-destructive, as update_investigation
+        // does (InvestigationToolsV2Test). logsearch_update_notification_targets is among them on that
+        // rule only: whether its PATCH replaces or adds to the target list is unverified (see the tool).
+        val patchTools = listOf(
+            "logsearch_update_detection_rule", "logsearch_update_notification", "logsearch_update_label",
+            "logsearch_update_saved_query", "logsearch_update_notification_targets",
+        )
+        for (patch in patchTools) {
+            assertEquals(false, annotations[patch], patch)
+        }
     }
 }

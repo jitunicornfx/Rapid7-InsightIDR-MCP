@@ -138,7 +138,7 @@ class SpoolStorePrivacyTest {
         share(shared)
         val store = store(shared)
 
-        val spool = store.newSpoolFile("lk1")
+        val spool = store.newSpoolFile("lk1").use { it.path }
         val manifest = store.manifestFor(spool).also { store.writePrivate(it, "{}") }
 
         assertPrivate(spool, "the spool file")
@@ -298,8 +298,8 @@ class SpoolStorePrivacyTest {
             privacyFor = { _, warn -> SpoolStore.Privacy.none(warn) },
         )
 
-        store.newSpoolFile("lk1")
-        store.newSpoolFile("lk2")
+        store.newSpoolFile("lk1").close()
+        store.newSpoolFile("lk2").close()
 
         assertEquals(1, warnings.count { "could not be made private" in it }, "$warnings")
     }
@@ -308,7 +308,7 @@ class SpoolStorePrivacyTest {
     fun `files that did come out private raise no such warning`() {
         val shared = File(root, "shared-evidence").apply { mkdirs() }
         share(shared)
-        store(shared).newSpoolFile("lk1")
+        store(shared).newSpoolFile("lk1").close()
         assertTrue(warnings.none { "could not be made private" in it }, "$warnings")
     }
 
@@ -343,8 +343,8 @@ class SpoolStorePrivacyTest {
             val principals = acl(dir).map { it.principal() }.distinct()
             assertNotEquals(listOf<UserPrincipal>(admins!!), principals, "private to a group a later run holds only as deny-only")
 
-            val fromElevated = elevated.newSpoolFile("lk1")
-            val later = store(dir.toFile()).newSpoolFile("lk2")
+            val fromElevated = elevated.newSpoolFile("lk1").use { it.path }
+            val later = store(dir.toFile()).newSpoolFile("lk2").use { it.path }
             Files.writeString(later, "x")
             assertEquals("x", Files.readString(later), "a run without elevation can still use the spool")
             assertEquals("", Files.readString(fromElevated), "and read what the elevated run spooled")

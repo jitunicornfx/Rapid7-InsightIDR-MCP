@@ -6,6 +6,8 @@ import io.ktor.client.engine.mock.respondError
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
+import io.ktor.utils.io.writeFully
+import io.ktor.utils.io.writer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -41,13 +43,41 @@ class UpdateCheckerTest {
     }
 
     @Test
-    fun `compareVersions tolerates v prefixes, short forms, and pre-release suffixes`() {
+    fun `compareVersions tolerates v prefixes, short forms, and build metadata`() {
         assertEquals(0, UpdateChecker.compareVersions("v0.1.6", "0.1.6"))
         assertEquals(0, UpdateChecker.compareVersions("0.1", "0.1.0"), "missing components count as 0")
-        assertEquals(0, UpdateChecker.compareVersions("1.2.3-rc1", "1.2.3"), "pre-release suffix ignored")
+        assertEquals(0, UpdateChecker.compareVersions("v0.1.6", "0.1.6+build5"), "build metadata ignored")
+        assertEquals(0, UpdateChecker.compareVersions("1.2.3-rc1+build5", "1.2.3-rc1"), "build metadata ignored")
         assertTrue(UpdateChecker.compareVersions("v0.2.0", "0.1.6") > 0)
         // Garbage must not throw; non-numeric components degrade to 0.
         assertEquals(0, UpdateChecker.compareVersions("not.a.version", "0.0.0"))
+    }
+
+    @Test
+    fun `a final release is newer than its own pre-releases`() {
+        // Ignoring the suffix made 0.5.0 equal 0.5.0-rc1, so a server on the release candidate was
+        // never offered the final release: only a strictly newer version is offered.
+        assertTrue(UpdateChecker.compareVersions("1.2.3", "1.2.3-rc1") > 0)
+        assertTrue(UpdateChecker.compareVersions("1.2.3-rc1", "1.2.3") < 0)
+        assertTrue(UpdateChecker.compareVersions("0.5.0-rc1", "0.4.9") > 0, "the numbers still come first")
+        assertTrue(UpdateChecker.evaluate("""{"tag_name":"v0.5.0"}""", currentVersion = "0.5.0-rc1").updateAvailable)
+        assertFalse(UpdateChecker.evaluate("""{"tag_name":"v0.5.0-rc1"}""", currentVersion = "0.5.0").updateAvailable)
+    }
+
+    @Test
+    fun `pre-releases of one version follow SemVer precedence`() {
+        // The ordering example of semver.org section 11, each strictly before the next.
+        val ordered = listOf(
+            "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta",
+            "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0",
+        )
+        ordered.zipWithNext().forEach { (lower, higher) ->
+            assertTrue(UpdateChecker.compareVersions(lower, higher) < 0, "$lower < $higher")
+            assertTrue(UpdateChecker.compareVersions(higher, lower) > 0, "$higher > $lower")
+        }
+        assertEquals(0, UpdateChecker.compareVersions("1.0.0-rc.1", "1.0.0-rc.1"))
+        // Numeric identifiers compare by value, however long.
+        assertTrue(UpdateChecker.compareVersions("1.0.0-rc.99999999999999999999", "1.0.0-rc.100000000000000000000") < 0)
     }
 
     // ---------------------------------------------------------------------
@@ -222,6 +252,51 @@ class UpdateCheckerTest {
         assertNull(request.headers["X-Api-Key"])
         assertNull(request.headers["Authorization"])
         assertTrue(request.headers[HttpHeaders.UserAgent]?.contains(SERVER_NAME) == true)
+    }
+
+    // GlobalScope on purpose, as in UpdateInstallerTest's streaming test: the producer has to outlive
+    // the MockEngine handler, which returns as soon as respond() does.
+    @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
+    @Test
+    fun `an endless body without a length is cut off at the cap, not buffered`() = runBlocking {
+        // get() read the whole body before handing back a response, so only a declared length was
+        // capped. Produced lazily and counted: read as a stream, little past the cap is asked for.
+        val produced = java.util.concurrent.atomic.AtomicLong()
+        val engine = MockEngine {
+            val body = kotlinx.coroutines.GlobalScope.writer(Dispatchers.IO) {
+                channel.writeFully("""{"tag_name":"v9.9.9","body":"""".toByteArray())
+                val chunk = ByteArray(64 * 1024) { 'A'.code.toByte() }
+                repeat(512) { // 32 MiB on offer
+                    channel.writeFully(chunk)
+                    channel.flush()
+                    produced.addAndGet(chunk.size.toLong())
+                }
+            }.channel
+            respond(body, HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
+        }
+
+        val result = UpdateChecker.check(currentVersion = "0.1.6", engine = engine)
+
+        assertFalse(result.updateAvailable, "an oversized body is no update")
+        assertTrue(produced.get() < 8L * 1024 * 1024, "${produced.get()} bytes were pulled past a ${UpdateChecker.MAX_BODY_BYTES}-byte cap")
+    }
+
+    @Test
+    fun `a streamed body within the cap is read in full`() = runBlocking {
+        val payload = """{"tag_name":"v0.9.9","body":"${"x".repeat(200_000)}"}""".toByteArray()
+        val engine = MockEngine { respond(io.ktor.utils.io.ByteReadChannel(payload), HttpStatusCode.OK) }
+
+        val result = UpdateChecker.check(currentVersion = "0.1.6", engine = engine)
+
+        assertTrue(result.updateAvailable)
+        assertEquals("0.9.9", result.latestVersion)
+    }
+
+    @Test
+    fun `readCapped returns everything up to the cap and nothing beyond it`() = runBlocking {
+        val bytes = ByteArray(1_000) { it.toByte() }
+        assertTrue(bytes.contentEquals(UpdateChecker.readCapped(io.ktor.utils.io.ByteReadChannel(bytes), 1_000)), "exactly at the cap")
+        assertNull(UpdateChecker.readCapped(io.ktor.utils.io.ByteReadChannel(bytes), 999), "one byte over")
     }
 
     @Test

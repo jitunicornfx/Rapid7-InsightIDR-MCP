@@ -1,12 +1,26 @@
 package com.jitunicornfx.insightidr.mcp
 
+import com.jitunicornfx.insightidr.mcp.testutil.InMemoryTransport
 import com.jitunicornfx.insightidr.mcp.testutil.parseEnvelope
+import com.jitunicornfx.insightidr.mcp.tools.SPOOL_MAX_LINK_CHARS
 import com.jitunicornfx.insightidr.mcp.tools.SpoolIo
 import com.jitunicornfx.insightidr.mcp.tools.eventsPage
 import com.jitunicornfx.insightidr.mcp.tools.registerLogSearchSpoolTools
 import com.jitunicornfx.insightidr.mcp.tools.sampleOf
+import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.respond
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.headersOf
+import io.modelcontextprotocol.kotlin.sdk.client.Client
+import io.modelcontextprotocol.kotlin.sdk.server.Server
+import io.modelcontextprotocol.kotlin.sdk.server.ServerOptions
+import io.modelcontextprotocol.kotlin.sdk.types.Implementation
+import io.modelcontextprotocol.kotlin.sdk.types.ServerCapabilities
 import io.modelcontextprotocol.kotlin.sdk.types.TextContent
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.boolean
@@ -54,8 +68,36 @@ class LogSearchSpoolToolsTest {
         contentType: String = "application/json",
         io: SpoolIo = SpoolIo(),
         failOnRequest: Int? = null,
+        store: SpoolStore = SpoolStore(tempDir.toPath()),
     ) = mcpHarness(responses = responses, contentType = contentType, failOnRequest = failOnRequest) {
-        registerLogSearchSpoolTools(it, SpoolStore(tempDir.toPath()), io)
+        registerLogSearchSpoolTools(it, store, io)
+    }
+
+    /**
+     * [harness] for a slow API: request number `i` (from 0) is answered after `latencyMs(i)`. mcpHarness
+     * answers at once, which is how a poll budget that counted only its own sleeps got through.
+     */
+    private suspend fun slowHarness(responses: List<Pair<HttpStatusCode, String>>, latencyMs: (Int) -> Long): McpTestHarness {
+        var index = 0
+        val engine = MockEngine {
+            val i = index++
+            delay(latencyMs(i))
+            val (status, body) = responses[minOf(i, responses.size - 1)]
+            respond(body, status, headersOf(HttpHeaders.ContentType, "application/json"))
+        }
+        val config = Config(apiKey = "test-key", region = Region.US, baseUrl = "https://us.api.insight.rapid7.com", requestTimeoutMillis = 60_000)
+        val server = Server(
+            Implementation("test-server", "1.0"),
+            ServerOptions(capabilities = ServerCapabilities(tools = ServerCapabilities.Tools(listChanged = false))),
+        )
+        server.registerLogSearchSpoolTools(Rapid7Client(config, engine), SpoolStore(tempDir.toPath()), SpoolIo())
+        val (clientTransport, serverTransport) = InMemoryTransport.createLinkedPair()
+        val client = Client(Implementation("test-client", "1.0"))
+        coroutineScope {
+            launch { client.connect(clientTransport) }
+            launch { server.createSession(serverTransport) }
+        }
+        return McpTestHarness(engine, client, emptyList())
     }
 
     /**
@@ -63,11 +105,11 @@ class LogSearchSpoolToolsTest {
      * throws and loses what was buffered since the last one — as a real full disk does.
      */
     private class FillingDisk(
-        file: java.nio.file.Path,
+        file: SpoolStore.SpoolFile,
         private val failOnFlush: Int = Int.MAX_VALUE,
         private val failOnClose: Boolean = false,
     ) : Writer() {
-        private val real = Files.newBufferedWriter(file)
+        private val real = java.nio.channels.Channels.newWriter(file.channel, Charsets.UTF_8)
         private val pending = StringBuilder()
         private var flushes = 0
         private var full = false
@@ -232,6 +274,147 @@ class LogSearchSpoolToolsTest {
         assertEquals(2, lines.size)
         lines.forEach { assertIs<JsonObject>(JsonCodec.compact.parseToJsonElement(it), it) }
         assertTrue("could not be read as JSON" in text)
+    }
+
+    @Test
+    fun `a page cut off by the process memory limit is called that, and the run resumes from its own link`() = runBlocking {
+        // The process-wide ResponseMemory is transient: another large read fills it while page 2 is
+        // fetched. Before this was checked, the cut-off prefix was reported as "could not be read as JSON".
+        val memory = ResponseMemory(limitBytes = 10_000)
+        var index = 0
+        val bodies = listOf(page("""{"id":1},{"id":2}""", NEXT_1), page("""{"id":3}"""))
+        val engine = MockEngine {
+            val i = index++
+            if (i == 1) assertTrue(memory.tryReserve(memory.limitBytes - memory.heldBytes), "another read fills it")
+            respond(bodies[i], HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
+        }
+        val config = Config(apiKey = "test-key", region = Region.US, baseUrl = "https://us.api.insight.rapid7.com", requestTimeoutMillis = 60_000)
+        val server = Server(
+            Implementation("test-server", "1.0"),
+            ServerOptions(capabilities = ServerCapabilities(tools = ServerCapabilities.Tools(listChanged = false))),
+        )
+        server.registerLogSearchSpoolTools(Rapid7Client(config, engine, responseMemory = memory), SpoolStore(tempDir.toPath()), SpoolIo())
+        val (clientTransport, serverTransport) = InMemoryTransport.createLinkedPair()
+        val client = Client(Implementation("test-client", "1.0"))
+        coroutineScope {
+            launch { client.connect(clientTransport) }
+            launch { server.createSession(serverTransport) }
+        }
+        val h = McpTestHarness(engine, client, emptyList())
+        val text = textOf(h.call("logsearch_spool_query_to_file", spoolArgs()))
+
+        assertEquals(2, spooled().single().readLines().filter { it.isNotBlank() }.size, "page 1 kept, nothing of page 2")
+        val status = text.substringAfter("status:").lineSequence().first().trim()
+        assertTrue(status.startsWith("INCOMPLETE — page 2 was cut off by this server before it was read"), status)
+        assertTrue("resume from the link given, a little later" in status, status)
+        assertFalse("could not be read as JSON" in text, text)
+        // The link that fetched page 2: resuming from it fetches page 2 again, so nothing is skipped.
+        assertTrue("resume_from_next_link" in text && NEXT_1 in serverAuthored(text), text)
+        assertFalse(manifest()["complete"]!!.jsonPrimitive.boolean)
+        memory.release(memory.heldBytes)
+    }
+
+    @Test
+    fun `a page over the per-response cap is called cut off, asks for a smaller per_page and offers no link`() = runBlocking {
+        // BodyCut.SIZE: fetching the page again would be cut off the same way, so no resume link is
+        // offered and the status says the earlier pages are kept and a new run starts from page one.
+        val first = page("""{"id":1},{"id":2}""", NEXT_1)
+        val big = page((1..400).joinToString(",") { """{"id":$it,"pad":"xxxxxxxxxxxxxxxxxxxx"}""" })
+        val bodies = listOf(first, big)
+        var index = 0
+        val engine = MockEngine {
+            respond(bodies[index++], HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
+        }
+        val config = Config(apiKey = "test-key", region = Region.US, baseUrl = "https://us.api.insight.rapid7.com", requestTimeoutMillis = 60_000)
+        val server = Server(
+            Implementation("test-server", "1.0"),
+            ServerOptions(capabilities = ServerCapabilities(tools = ServerCapabilities.Tools(listChanged = false))),
+        )
+        val cap = first.length.toLong() + 64
+        assertTrue(big.length > cap, "the second page must exceed the cap")
+        server.registerLogSearchSpoolTools(Rapid7Client(config, engine, maxResponseBytes = cap), SpoolStore(tempDir.toPath()), SpoolIo())
+        val (clientTransport, serverTransport) = InMemoryTransport.createLinkedPair()
+        val client = Client(Implementation("test-client", "1.0"))
+        coroutineScope {
+            launch { client.connect(clientTransport) }
+            launch { server.createSession(serverTransport) }
+        }
+        val h = McpTestHarness(engine, client, emptyList())
+        val text = textOf(h.call("logsearch_spool_query_to_file", spoolArgs()))
+
+        assertEquals(2, spooled().single().readLines().filter { it.isNotBlank() }.size, "page 1 kept, nothing of page 2")
+        val status = text.substringAfter("status:").lineSequence().first().trim()
+        assertTrue(status.startsWith("INCOMPLETE — page 2 was cut off by this server before it was read"), status)
+        assertTrue("The events of the earlier pages are in this file, and a new run starts again from the first page" in status, status)
+        assertTrue("smaller per_page" in status, status)
+        assertFalse("could not be read as JSON" in text, text)
+        assertFalse("resume_from_next_link =" in text, text)
+        assertFalse("failed validation" in text, text)
+        assertFalse(manifest()["complete"]!!.jsonPrimitive.boolean)
+    }
+
+    @Test
+    fun `a first page over the per-response cap says nothing was written, not that earlier pages are in a file`() = runBlocking {
+        val big = page((1..400).joinToString(",") { """{"id":$it,"pad":"xxxxxxxxxxxxxxxxxxxx"}""" })
+        val h = cutHarness(listOf(big), Rapid7Client(testConfig(), engineFor(listOf(big)), maxResponseBytes = 1_000))
+        val text = textOf(h.call("logsearch_spool_query_to_file", spoolArgs()))
+
+        assertTrue(spooled().isEmpty(), "no file is created when no event was written")
+        val status = text.substringAfter("status:").lineSequence().first().trim()
+        assertTrue(status.startsWith("INCOMPLETE — page 1 was cut off by this server before it was read"), status)
+        assertTrue("Nothing was written to a file" in status, status)
+        assertFalse("earlier pages" in status, status)
+        assertFalse("resume_from_next_link =" in text, text)
+    }
+
+    @Test
+    fun `a memory cut-off after a link the summary would withhold offers no link and says the earlier pages are kept`() = runBlocking {
+        // An allowed host, but longer than a resume link may be shown: following it is fine, offering
+        // it is not. The status must not promise "the link given", nor read as stopped by a cap.
+        val longNext = NEXT_1 + "?" + "a".repeat(2_100)
+        val memory = ResponseMemory(limitBytes = 10_000)
+        var index = 0
+        val bodies = listOf(page("""{"id":1},{"id":2}""", longNext), page("""{"id":3}"""))
+        val engine = MockEngine {
+            val i = index++
+            if (i == 1) assertTrue(memory.tryReserve(memory.limitBytes - memory.heldBytes), "another read fills it")
+            respond(bodies[i], HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
+        }
+        val h = cutHarness(bodies, Rapid7Client(testConfig(), engine, responseMemory = memory))
+        val text = textOf(h.call("logsearch_spool_query_to_file", spoolArgs()))
+
+        assertEquals(2, index, "the long link was followed")
+        val status = text.substringAfter("status:").lineSequence().first().trim()
+        assertTrue(status.startsWith("INCOMPLETE — page 2 was cut off by this server before it was read"), status)
+        assertTrue("run this tool again, a little later" in status, status)
+        assertTrue("The events of the earlier pages are in this file" in status, status)
+        assertFalse("resume from the link given" in status, status)
+        assertFalse("resume_from_next_link =" in text, text)
+        assertFalse("raise the cap that stopped it" in text, text)
+        memory.release(memory.heldBytes)
+    }
+
+    private fun testConfig() =
+        Config(apiKey = "test-key", region = Region.US, baseUrl = "https://us.api.insight.rapid7.com", requestTimeoutMillis = 60_000)
+
+    private fun engineFor(bodies: List<String>): MockEngine {
+        var index = 0
+        return MockEngine { respond(bodies[index++], HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json")) }
+    }
+
+    private suspend fun cutHarness(bodies: List<String>, rapid7: Rapid7Client): McpTestHarness {
+        val server = Server(
+            Implementation("test-server", "1.0"),
+            ServerOptions(capabilities = ServerCapabilities(tools = ServerCapabilities.Tools(listChanged = false))),
+        )
+        server.registerLogSearchSpoolTools(rapid7, SpoolStore(tempDir.toPath()), SpoolIo())
+        val (clientTransport, serverTransport) = InMemoryTransport.createLinkedPair()
+        val client = Client(Implementation("test-client", "1.0"))
+        coroutineScope {
+            launch { client.connect(clientTransport) }
+            launch { server.createSession(serverTransport) }
+        }
+        return McpTestHarness(MockEngine { error("unused: ${bodies.size} bodies") }, client, emptyList())
     }
 
     @Test
@@ -1221,6 +1404,121 @@ class LogSearchSpoolToolsTest {
         assertTrue(parsed.containsKey("status"))
         assertTrue(parsed["warning"]!!.toString().contains("UNTRUSTED"))
     }
+
+    @Test
+    fun `a page that does not come back within the budget stops the run with the link to fetch it from`() = runBlocking {
+        // Page 1 at once, page 2 after 5 s, on a 1 s budget. Through 0.4.6 the fetch of page 2 was not
+        // bounded by the budget at all, so the run took the 5 s (or the client's timeout cancelled it).
+        val h = slowHarness(
+            listOf(HttpStatusCode.OK to page("""{"id":1}""", NEXT_1), HttpStatusCode.OK to page("""{"id":2}""")),
+        ) { i -> if (i == 0) 0 else 5_000 }
+        val started = System.nanoTime()
+        val text = textOf(h.call("logsearch_spool_query_to_file", spoolArgs("max_duration_ms" to 1_000)))
+        val tookMs = (System.nanoTime() - started) / 1_000_000
+
+        assertTrue(tookMs < 2_500, "took ${tookMs}ms on a 1000ms budget")
+        val status = text.substringAfter("status:").lineSequence().first().trim()
+        assertTrue(status.startsWith("STOPPED at the max_duration_ms budget (1000ms)"), status)
+        assertTrue("resume_from_next_link = $NEXT_1" in text, text)
+        assertEquals(listOf("""{"id":1}"""), spooled().single().readLines())
+    }
+
+    @Test
+    fun `the first page's polling ends with the run's budget, however long each poll takes`() = runBlocking {
+        // A query still running, every poll 800 ms, on a 1 s budget. Counting only the sleeps between
+        // polls, as through 0.4.6, this was two polls: 2 x (500 + 800) ms, and the submit on top.
+        val self = "https://us.rest.logs.insight.rapid7.com/query/cont-7"
+        val h = slowHarness(listOf(HttpStatusCode.Accepted to """{"id":"cont-7","links":[{"rel":"Self","href":"$self"}]}""")) { i ->
+            if (i == 0) 0 else 800
+        }
+        val started = System.nanoTime()
+        val text = textOf(h.call("logsearch_spool_query_to_file", spoolArgs("max_duration_ms" to 1_000)))
+        val tookMs = (System.nanoTime() - started) / 1_000_000
+
+        assertTrue(tookMs < 2_000, "took ${tookMs}ms on a 1000ms budget")
+        assertTrue("INCOMPLETE — the query was still running" in text, text)
+        assertTrue("resume_from_next_link = $self" in text, text)
+    }
+
+    @Test
+    fun `the spool file is written through the handle that created it, not opened again by name`() = runBlocking {
+        // Someone who can delete entries in the spool directory moves the new private file away and
+        // puts a file of their own at its name, between the create and the open. Through 0.4.6 the
+        // file was opened again by name, and every event went into theirs.
+        val decoy = mutableListOf<java.nio.file.Path>()
+        val movedAway = tempDir.toPath().resolve("moved-away.bin")
+        val io = SpoolIo(
+            open = { file ->
+                Files.move(file.path, movedAway)
+                decoy.add(Files.createFile(file.path))
+                SpoolIo().open(file)
+            },
+        )
+        val h = harness(listOf(HttpStatusCode.OK to page("""{"id":1},{"id":2}""")), io = io)
+        val text = textOf(h.call("logsearch_spool_query_to_file", spoolArgs()))
+
+        assertTrue("Spooled 2 events" in text, text)
+        assertEquals(0L, Files.size(decoy.single()), "nothing may reach a file put at the spool file's name")
+        assertEquals(listOf("""{"id":1}""", """{"id":2}"""), Files.readAllLines(movedAway))
+        assertEquals(Files.size(movedAway), manifest()["bytes"]!!.jsonPrimitive.long, "the size is the created file's, read from its handle")
+    }
+
+    @Test
+    fun `a resumed run records what it resumed from, and keeps the arguments it ignored apart`() = runBlocking {
+        val h = harness(listOf(HttpStatusCode.OK to page("""{"id":1}""")))
+        val text = textOf(
+            h.call(
+                "logsearch_spool_query_to_file",
+                mapOf(
+                    "resume_from_next_link" to NEXT_1, "query" to "where(edited)", "time_range" to "last 9 days",
+                    "log_keys" to listOf("lk9"), "labels" to "lab9", "per_page" to 50,
+                ),
+            ),
+        )
+        assertEquals(NEXT_1, h.requests.single().url.toString(), "precondition: the link was run, not the query")
+
+        val manifest = manifest()
+        assertEquals(NEXT_1, manifest["resumed_from"]!!.jsonPrimitive.content)
+        for (key in listOf("query", "time_range", "from", "to", "logs")) {
+            assertFalse(manifest.containsKey(key), "an ignored argument recorded as the query: $key")
+        }
+        val ignored = manifest["ignored_arguments"]!!.jsonObject
+        assertEquals("where(edited)", ignored["query"]!!.jsonPrimitive.content)
+        assertEquals("last 9 days", ignored["time_range"]!!.jsonPrimitive.content)
+        // The summary and the manifest name the same arguments, from one list.
+        assertEquals(listOf("query", "time_range", "log_keys", "labels", "per_page"), ignored.keys.toList())
+
+        val authored = serverAuthored(text)
+        assertTrue("  resumed:   from $NEXT_1\n" in authored, authored)
+        assertTrue("  ignored:   query, time_range, log_keys, labels, per_page (" in authored, authored)
+        assertFalse("where(edited)" in authored || "last 9 days" in authored || "lk9" in authored || "lab9" in authored, authored)
+        assertTrue("-resumed-" in spooled().single().name, spooled().single().name)
+    }
+
+    @Test
+    fun `a resumed run whose link may not be printed says only that it was resumed`() = runBlocking {
+        // Allowed to be followed, but not printable: past the length a resume link may have.
+        val long = "$NEXT_1?" + "a".repeat(SPOOL_MAX_LINK_CHARS)
+        val h = harness(listOf(HttpStatusCode.OK to page("""{"id":1}""")))
+        val text = textOf(h.call("logsearch_spool_query_to_file", mapOf("resume_from_next_link" to long)))
+
+        assertTrue("  resumed:   from a previous run's next link (not shown: it failed validation)\n" in text, text)
+        assertFalse("aaaa" in text, "the link is not shown")
+        assertTrue(manifest()["resumed_from"] is kotlinx.serialization.json.JsonNull)
+        assertTrue(manifest().containsKey("resumed_from_withheld"))
+    }
+
+    @Test
+    fun `the summary says how long the file is kept, and that it is not deleted when nothing sweeps`() = runBlocking {
+        val unswept = textOf(harness(listOf(HttpStatusCode.OK to page("""{"id":1}"""))).call("logsearch_spool_query_to_file", spoolArgs()))
+        assertTrue("  retention: this server does not delete it" in unswept, unswept)
+
+        val store = SpoolStore(tempDir.toPath())
+        store.startRetention(24L * 3_600_000).use {
+            val swept = textOf(harness(listOf(HttpStatusCode.OK to page("""{"id":1}""")), store = store).call("logsearch_spool_query_to_file", spoolArgs()))
+            assertTrue("  retention: deleted once it is 24h old (swept at startup and every hour while this server runs)" in swept, swept)
+        }
+    }
 }
 
 class SpoolStoreTest {
@@ -1237,8 +1535,8 @@ class SpoolStoreTest {
         val store = SpoolStore(tempDir.toPath())
         store.prepare()
 
-        val old = store.newSpoolFile("lk1").toFile()
-        val fresh = store.newSpoolFile("lk2").toFile()
+        val old = store.newSpoolFile("lk1").use { it.path }.toFile()
+        val fresh = store.newSpoolFile("lk2").use { it.path }.toFile()
         val now = System.currentTimeMillis()
         old.setLastModified(now - 48L * 3_600_000)
 
@@ -1252,10 +1550,26 @@ class SpoolStoreTest {
     @Test
     fun `a hostile label cannot escape the spool directory`() {
         val store = SpoolStore(tempDir.toPath())
-        val file = store.newSpoolFile("../../../etc/passwd").toFile()
+        val file = store.newSpoolFile("../../../etc/passwd").use { it.path }.toFile()
 
         assertEquals(tempDir.canonicalPath, file.parentFile.canonicalPath)
         assertFalse(".." in file.name)
         assertTrue(file.name.startsWith(SpoolStore.FILE_PREFIX))
+    }
+
+    @Test
+    fun `retention sweeps again while the server runs, not only at startup`() {
+        // Through 0.4.6 the sweep ran once, at startup: a server left up kept every file until restarted.
+        val store = SpoolStore(tempDir.toPath())
+        store.startRetention(olderThanMillis = 24L * 3_600_000, intervalMillis = 50).use {
+            assertEquals(24L * 3_600_000, store.retentionMillis)
+            // Written after the startup sweep, and already past its retention.
+            val stale = store.newSpoolFile("lk1").use { it.path }.toFile()
+            stale.setLastModified(System.currentTimeMillis() - 48L * 3_600_000)
+            val until = System.nanoTime() + 5_000_000_000L
+            while (stale.exists() && System.nanoTime() < until) Thread.sleep(20)
+            assertFalse(stale.exists(), "a later sweep must remove a file that has passed its retention")
+        }
+        assertEquals(0L, store.retentionMillis, "stopped, nothing sweeps")
     }
 }

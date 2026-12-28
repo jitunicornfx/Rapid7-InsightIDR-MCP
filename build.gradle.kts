@@ -13,7 +13,7 @@ plugins {
     alias(libs.plugins.kotlin.jvm)
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.shadow)
-    id ("org.sonarqube") version "7.6.0.18749"
+    alias(libs.plugins.sonarqube)
     application
     jacoco
 }
@@ -69,7 +69,18 @@ fun gitOutput(vararg args: String): Provider<String> =
 // Deliberately not `git describe`: it needs tags and fails on a shallow CI clone.
 val gitSha: Provider<String> = gitOutput("rev-parse", "--short=12", "HEAD")
 val gitCommitTime: Provider<String> = gitOutput("log", "-1", "--format=%cI")
-val gitStatus: Provider<String> = gitOutput("status", "--porcelain", "--untracked-files=no")
+// Untracked files count: sourceSets read the filesystem, not the git index, so a new .kt or resource that
+// was never `git add`-ed IS compiled into the jar, and up to 0.4.6 (`--untracked-files=no`) such a build
+// still said dirty=false. The pathspec keeps the question to what the build reads, so tool directories
+// that are not build inputs (`.kotlin/` session files, `.claude/`, an editor's scratch files) neither
+// need a .gitignore entry nor make every build dirty. Ignored paths (build/, .gradle/) never show.
+// The pathspec narrows TRACKED changes too: up to 0.4.6 an edit to any tracked file (README.md, docs/,
+// .github/, gradlew) made the build dirty, and now only one to a build input does. Deliberate: such an
+// edit does not change the jar. Keep this list in step with what the build reads.
+val gitStatus: Provider<String> = gitOutput(
+    "status", "--porcelain", "--untracked-files=normal", "--",
+    "src", "build.gradle.kts", "settings.gradle.kts", "gradle.properties", "gradle",
+)
 
 // An empty status also means "no git at all", so only claim dirtiness when there IS a SHA.
 val gitDirty: Provider<Boolean> = provider { gitSha.get().isNotEmpty() && gitStatus.get().isNotBlank() }
@@ -157,10 +168,10 @@ dependencies {
 
     // JUnit Platform engine so `useJUnitPlatform()` can actually discover and run tests.
     // JUnit 6 unifies platform/jupiter/vintage under one 6.x version (baseline Java 17+).
-    testImplementation(platform("org.junit:junit-bom:6.1.3"))
-    testRuntimeOnly("org.junit.jupiter:junit-jupiter-engine")
+    testImplementation(platform(libs.junit.bom))
+    testRuntimeOnly(libs.junit.jupiter.engine)
     // Pin the launcher to the same 6.x line so Gradle's test worker matches the engine.
-    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+    testRuntimeOnly(libs.junit.platform.launcher)
 
 }
 
@@ -168,11 +179,25 @@ application {
     mainClass.set("com.jitunicornfx.insightidr.mcp.MainKt")
 }
 
+// JDK 21 is the oldest runtime this server supports. jvmTarget only fixes the class-file version: on its
+// own kotlinc resolves JDK APIs against whichever JDK runs Gradle (no toolchain is declared, so that is
+// the builder's JAVA_HOME - JDK 25 on the release workstation), and a call to an API added after 21
+// (`Reader.of`, `Stream.gather`, `ScopedValue`, ...) would compile, pass every test on 25 and then fail
+// with NoSuchMethodError on a JDK 21 host after auto-update. -Xjdk-release=21 compiles against the JDK 21
+// API (the running JDK's ct.sym), so such a call is a compile error instead. A toolchain is deliberately
+// not pinned: it would make building need that exact JDK (or Gradle downloading one), and the CI
+// workflow runs the suite on 21 and 25 instead.
 kotlin {
     compilerOptions {
         jvmTarget = JvmTarget.JVM_21
         javaParameters = true
+        freeCompilerArgs.add("-Xjdk-release=21")
     }
+}
+
+// The same rule for javac, should a Java source ever be added (there are none today).
+tasks.withType<JavaCompile>().configureEach {
+    options.release = 21
 }
 
 java {
@@ -191,7 +216,7 @@ tasks.test {
 
 jacoco {
     // 0.8.15+ is required to instrument/run under recent JDKs (this project builds on JDK 21+).
-    toolVersion = "0.8.16"
+    toolVersion = libs.versions.jacoco.get()
 }
 
 tasks.jacocoTestReport {
@@ -203,16 +228,52 @@ tasks.jacocoTestReport {
     }
 }
 
-// Optional coverage gate. Raise `minimum` once tests exist to fail the build below a threshold.
+// Coverage ratchet, run by `check` (and so by `build` and CI). Up to 0.4.6 the minimum was 0.00 and
+// nothing ran the task, so a drop went unflagged. Measured 2026-12-28 on the Kotlin 2.5.0 / Ktor 3.6.3
+// toolchain (657 tests, JDK 25, Windows): 95.5% line and 78.3% branch over the bundle; UpdateInstaller
+// 88.9%, SpoolStore 89.8%, UploadPolicy 89.6% and HttpTransportSecurity 100% line. Each limit sits about
+// two points below its measured value: enough margin for the platform-bound branches (POSIX permissions
+// run on Linux and macOS, the ACL paths only on Windows) without letting an untested file slip in.
+// Re-measured the same day with every fix of this release integrated (740 tests): 95.2% line, 79.3%
+// branch; UpdateInstaller 88.3%, SpoolStore 88.5%, UploadPolicy 89.6%, HttpTransportSecurity 100%. On
+// files this small "two points" is a few lines: the margins above each per-file limit are 4 covered
+// lines for UpdateInstaller (318/360, 314 needed), 3 for SpoolStore (193/218) and 1 for UploadPolicy
+// (43/48). Linux runs other platform branches; re-check these after the first CI run there.
+// Raise the numbers when coverage rises; never lower one to get a change through.
 tasks.jacocoTestCoverageVerification {
+    dependsOn(tasks.test)
     violationRules {
         rule {
             limit {
                 counter = "LINE"
-                minimum = "0.00".toBigDecimal()
+                minimum = "0.93".toBigDecimal()
+            }
+            limit {
+                counter = "BRANCH"
+                minimum = "0.76".toBigDecimal()
+            }
+        }
+        // The files that guard the host: what auto-update installs, what reaches disk, what is uploaded,
+        // and who may reach the --http transport. Per source file, so one of them cannot fall while the
+        // bundle total hides it.
+        rule {
+            element = "SOURCEFILE"
+            includes = listOf(
+                "com/jitunicornfx/insightidr/mcp/UpdateInstaller.kt",
+                "com/jitunicornfx/insightidr/mcp/SpoolStore.kt",
+                "com/jitunicornfx/insightidr/mcp/UploadPolicy.kt",
+                "com/jitunicornfx/insightidr/mcp/HttpTransportSecurity.kt",
+            )
+            limit {
+                counter = "LINE"
+                minimum = "0.87".toBigDecimal()
             }
         }
     }
+}
+
+tasks.check {
+    dependsOn(tasks.jacocoTestCoverageVerification)
 }
 
 // Point SonarQube at the JaCoCo XML report.
@@ -223,6 +284,13 @@ sonar {
             layout.buildDirectory.file("reports/jacoco/test/jacocoTestReport.xml").get().asFile.path,
         )
     }
+}
+
+// Sonar reads that XML but does not produce it, and its task is not guaranteed to depend on the report
+// (unverified for 7.6: the plugin appears only to order itself after test). Depend on it explicitly, so
+// `./gradlew sonar` alone cannot upload stale or missing coverage.
+tasks.named("sonar") {
+    dependsOn(tasks.jacocoTestReport)
 }
 
 tasks.shadowJar {

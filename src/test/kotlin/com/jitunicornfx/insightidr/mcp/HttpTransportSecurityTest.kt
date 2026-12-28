@@ -70,6 +70,8 @@ class HttpTransportSecurityTest {
         val ok = c.get("/mcp") { header(HttpHeaders.Host, "localhost"); header(HttpHeaders.Origin, "https://app.example") }
         assertEquals(HttpStatusCode.OK, ok.status)
         assertEquals("https://app.example", ok.headers[HttpHeaders.AccessControlAllowOrigin])
+        val exposed = ok.headers[HttpHeaders.AccessControlExposeHeaders].orEmpty().lowercase()
+        assertTrue("mcp-session-id" in exposed && "www-authenticate" in exposed && "retry-after" in exposed, exposed)
         // An allow-listed origin's host is also an acceptable Host header value.
         assertEquals(HttpStatusCode.OK, c.get("/mcp") { header(HttpHeaders.Host, "app.example") }.status)
     }
@@ -297,6 +299,137 @@ class HttpTransportSecurityTest {
         for (name in listOf("localhost.example.com", "127.0.0.1.evil.example", "my-laptop", "loopback")) {
             assertFalse(isLoopback(name), "$name must not be resolved")
         }
+    }
+
+    @Test
+    fun `the guard's own refusals reach an allow-listed browser, with the header that explains them`() =
+        app(loopbackToken.copy(allowedOrigins = listOf("https://ui.example"), maxAuthFailures = 1, maxBodyBytes = 10)) { c ->
+            // The CORS plugin runs after the guard, so it never sees a request the guard has finished.
+            // Without CORS headers of its own, a refusal is an opaque network error to the page: it
+            // cannot tell an expired token, or a throttle, from a server that is down.
+            fun io.ktor.client.statement.HttpResponse.exposed() =
+                headers[HttpHeaders.AccessControlExposeHeaders].orEmpty().split(',').map { it.trim().lowercase() }
+            val ui = HttpHeaders.Origin to "https://ui.example"
+
+            val unauthorized = c.get("/mcp") { header(HttpHeaders.Host, "localhost"); header(ui.first, ui.second); header(HttpHeaders.Authorization, "Bearer wrong") }
+            assertEquals(HttpStatusCode.Unauthorized, unauthorized.status)
+            // Exactly one value, from the guard: a later Ktor that also ran CORS after a finished call
+            // would add a second, which browsers reject. A single-value read would not see it.
+            assertEquals(listOf("https://ui.example"), unauthorized.headers.getAll(HttpHeaders.AccessControlAllowOrigin))
+            assertTrue("www-authenticate" in unauthorized.exposed(), unauthorized.headers.toString())
+            assertTrue(unauthorized.headers.getAll(HttpHeaders.Vary).orEmpty().any { "origin" in it.lowercase() })
+
+            val throttled = c.get("/mcp") { header(HttpHeaders.Host, "localhost"); header(ui.first, ui.second); header(HttpHeaders.Authorization, "Bearer s3cret-token") }
+            assertEquals(HttpStatusCode.TooManyRequests, throttled.status)
+            assertEquals(listOf("https://ui.example"), throttled.headers.getAll(HttpHeaders.AccessControlAllowOrigin))
+            assertTrue("retry-after" in throttled.exposed(), throttled.headers.toString())
+
+            // An origin that is not allow-listed still gets nothing at all.
+            val evil = c.get("/mcp") { header(HttpHeaders.Host, "localhost"); header(HttpHeaders.Origin, "https://evil.example") }
+            assertEquals(HttpStatusCode.Forbidden, evil.status)
+            assertNull(evil.headers[HttpHeaders.AccessControlAllowOrigin])
+            // Nor does a request with no Origin, which no browser made.
+            assertNull(c.get("/mcp") { header(HttpHeaders.Host, "localhost") }.headers[HttpHeaders.AccessControlAllowOrigin])
+        }
+
+    @Test
+    fun `an oversized body refused to an allow-listed browser carries CORS headers too`() =
+        app(loopbackNoToken.copy(allowedOrigins = listOf("https://ui.example"), maxBodyBytes = 10)) { c ->
+            val r = c.post("/mcp") {
+                header(HttpHeaders.Host, "localhost")
+                header(HttpHeaders.Origin, "https://ui.example")
+                contentType(ContentType.Application.Json)
+                setBody("{\"a\":\"0123456789abcdef\"}")
+            }
+            assertEquals(HttpStatusCode.PayloadTooLarge, r.status)
+            assertEquals(listOf("https://ui.example"), r.headers.getAll(HttpHeaders.AccessControlAllowOrigin))
+        }
+
+    @Test
+    fun `with no token, a request a proxy relayed is refused`() = app(loopbackNoToken) { c ->
+        // The README's remote setup is a proxy in front of a 127.0.0.1 bind, the proxy sending Host
+        // 127.0.0.1. With the token forgotten, everything that can reach the proxy would get every tool.
+        for (relayed in listOf(HttpHeaders.XForwardedFor to "203.0.113.7", HttpHeaders.Forwarded to "for=203.0.113.7", "X-Real-IP" to "203.0.113.7")) {
+            val r = c.get("/mcp") { header(HttpHeaders.Host, "127.0.0.1:3072"); header(relayed.first, relayed.second) }
+            assertEquals(HttpStatusCode.Forbidden, r.status, relayed.first)
+            assertTrue(Config.ENV_HTTP_TOKEN in r.bodyAsText(), "say what to set")
+        }
+        assertEquals(HttpStatusCode.OK, c.get("/mcp") { header(HttpHeaders.Host, "127.0.0.1:3072") }.status, "a local client is unaffected")
+    }
+
+    @Test
+    fun `with a token, a relayed request is served like any other`() = app(loopbackToken) { c ->
+        val r = c.get("/mcp") {
+            header(HttpHeaders.Host, "127.0.0.1")
+            header(HttpHeaders.XForwardedFor, "203.0.113.7")
+            header(HttpHeaders.Authorization, "Bearer s3cret-token")
+        }
+        assertEquals(HttpStatusCode.OK, r.status)
+    }
+
+    @Test
+    fun `the lockout key is the peer, unless the peer is a trusted proxy`() {
+        val proxy = setOf("127.0.0.1")
+        // No trusted proxy: forwarding headers are anyone's to write, so they are never read.
+        assertEquals("127.0.0.1", limiterKey("127.0.0.1", listOf("203.0.113.1"), emptySet()))
+        assertEquals("198.51.100.9", limiterKey("198.51.100.9", listOf("203.0.113.1"), proxy), "a peer that is not the proxy")
+        // Behind the proxy, the hop it appended: the right-most one.
+        assertEquals("203.0.113.1", limiterKey("127.0.0.1", listOf("203.0.113.1"), proxy))
+        assertEquals("203.0.113.1", limiterKey("127.0.0.1", listOf("10.9.9.9, 203.0.113.1"), proxy), "what the client wrote is to the left")
+        assertEquals("203.0.113.1", limiterKey("127.0.0.1", listOf("10.9.9.9", "203.0.113.1"), proxy), "repeated header lines are one list")
+        // A chain of trusted proxies is walked past.
+        assertEquals("203.0.113.1", limiterKey("127.0.0.1", listOf("203.0.113.1, 10.0.0.2"), setOf("127.0.0.1", "10.0.0.2")))
+        // Ports some proxies add, and IPv6, in canonical form.
+        assertEquals("203.0.113.1", limiterKey("127.0.0.1", listOf("203.0.113.1:5678"), proxy))
+        assertEquals("2001:db8:0:0:0:0:0:1", limiterKey("127.0.0.1", listOf("[2001:db8::1]:443"), proxy))
+        assertEquals("2001:db8:0:0:0:0:0:1", limiterKey("127.0.0.1", listOf("2001:DB8::1"), proxy))
+        assertEquals("203.0.113.1", limiterKey("0:0:0:0:0:0:0:1", listOf("203.0.113.1"), setOf("0:0:0:0:0:0:0:1")), "the peer is compared canonically")
+        // Nothing usable: the proxy's own, shared, key. Never a name, never DNS.
+        assertEquals("127.0.0.1", limiterKey("127.0.0.1", emptyList(), proxy))
+        assertEquals("127.0.0.1", limiterKey("127.0.0.1", listOf("unknown"), proxy))
+        assertEquals("127.0.0.1", limiterKey("127.0.0.1", listOf("client.example"), proxy))
+        assertEquals("127.0.0.1", limiterKey("127.0.0.1", listOf("127.0.0.1"), proxy), "only proxies in the chain")
+        // A peer that is not an address literal (the test engine's) is used as it is.
+        assertEquals("localhost", limiterKey("localhost", listOf("203.0.113.1"), proxy))
+    }
+
+    @Test
+    fun `address literals are canonicalised without DNS`() {
+        assertEquals("127.0.0.1", canonicalIpLiteral(" 127.0.0.1 "))
+        assertEquals("10.0.0.1", canonicalIpLiteral("010.000.000.001"))
+        assertEquals("0:0:0:0:0:0:0:1", canonicalIpLiteral("::1"))
+        assertEquals("0:0:0:0:0:0:0:1", canonicalIpLiteral("[0:0:0:0:0:0:0:1]"))
+        assertEquals("fe80:0:0:0:0:0:0:1", canonicalIpLiteral("fe80::1%eth0"))
+        for (notALiteral in listOf("", "localhost", "example.com", "1.2.3", "1.2.3.4.5", "256.1.1.1", "1.2.3.-4", "abc:def", "::g", "1.2.3.4/8")) {
+            assertNull(canonicalIpLiteral(notALiteral), notALiteral)
+        }
+        assertEquals("[0:0:0:0:0:0:0:1]", canonicalHost("[::1]"))
+        assertEquals("[0:0:0:0:0:0:0:1]", canonicalHost("0:0:0:0:0:0:0:1"))
+        assertEquals("app.example", canonicalHost("App.Example"))
+    }
+
+    @Test
+    fun `an IPv6 loopback bind accepts its own Host however it is spelt`() =
+        app(loopbackNoToken.copy(bindHost = "0:0:0:0:0:0:0:1")) { c ->
+            // The bind host used to be compared as typed, unbracketed, so this bind refused every client.
+            assertEquals(HttpStatusCode.OK, c.get("/mcp") { header(HttpHeaders.Host, "[0:0:0:0:0:0:0:1]:3072") }.status)
+            assertEquals(HttpStatusCode.OK, c.get("/mcp") { header(HttpHeaders.Host, "[::1]:3072") }.status)
+            assertEquals(421, c.get("/mcp") { header(HttpHeaders.Host, "[::2]:3072") }.status.value)
+        }
+
+    @Test
+    fun `an IPv6 allow-listed origin's host is an acceptable Host`() =
+        app(loopbackNoToken.copy(allowedOrigins = listOf("http://[fd00::5]:5173"))) { c ->
+            // Its host was cut at the first colon, to "[", and so never matched.
+            assertEquals(HttpStatusCode.OK, c.get("/mcp") { header(HttpHeaders.Host, "[fd00::5]:3072") }.status)
+            assertEquals(HttpStatusCode.OK, c.get("/mcp") { header(HttpHeaders.Host, "[fd00:0:0:0:0:0:0:5]") }.status)
+            assertEquals(421, c.get("/mcp") { header(HttpHeaders.Host, "[fd00::6]:3072") }.status.value)
+        }
+
+    @Test
+    fun `localhost is bound as the literal it was approved as`() {
+        for (name in listOf("localhost", "LOCALHOST", " localhost ")) assertEquals("127.0.0.1", bindAddressFor(name), name)
+        for (other in listOf("127.0.0.1", "::1", "0.0.0.0", "mcp.corp.example")) assertEquals(other, bindAddressFor(other))
     }
 
     @Test

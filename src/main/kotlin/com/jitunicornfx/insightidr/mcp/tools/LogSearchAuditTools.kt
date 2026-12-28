@@ -51,6 +51,7 @@ fun Server.registerLogSearchAuditTools(client: Rapid7Client) {
         },
     ) { args ->
         val (wait, timeout) = args.pollArgs()
+        val exporting = args.stringOrNull("export_format") != null
         requireTimeWindow(args)
         client.submitLogSearchQuery(
             HttpMethod.Get,
@@ -63,7 +64,8 @@ fun Server.registerLogSearchAuditTools(client: Rapid7Client) {
             ) + timeWindowQuery(args) + queryResultQuery(args),
             wait = wait,
             timeout = timeout,
-        ).notingUnfinishedQuery(exporting = args.stringOrNull("export_format") != null).toToolResult()
+            exporting = exporting,
+        ).notingUnfinishedQuery(exporting = exporting).toToolResult()
     }
 
     apiTool(
@@ -82,6 +84,7 @@ fun Server.registerLogSearchAuditTools(client: Rapid7Client) {
         },
     ) { args ->
         val (wait, timeout) = args.pollArgs()
+        val exporting = args.stringOrNull("export_format") != null
         requireTimeWindow(args)
         val body = buildJsonObject {
             putOpt("logs", args.arrayOrNull("log_keys"))
@@ -97,7 +100,8 @@ fun Server.registerLogSearchAuditTools(client: Rapid7Client) {
             jsonBody = body,
             wait = wait,
             timeout = timeout,
-        ).notingUnfinishedQuery(exporting = args.stringOrNull("export_format") != null).toToolResult()
+            exporting = exporting,
+        ).notingUnfinishedQuery(exporting = exporting).toToolResult()
     }
 
     apiTool(

@@ -717,4 +717,25 @@ class LogSearchQueryToolsTest {
         val result = h.call("logsearch_query_log", emptyMap())
         assertTrue(result.isError == true)
     }
+
+    @Test
+    fun `an export with the default polling makes one request and hands back the 202 that names the job`() = runBlocking {
+        // With no poll arguments, wait_for_completion is true. Through 0.4.6 that followed the export's
+        // rel="Self" link, the export JOB's, every 500 ms for poll_timeout_ms, and returned the job's
+        // body in place of the 202. Whether the live job body keeps a Self link is unverified; this one
+        // does, which is the case that cost most.
+        val exportJob = "https://us.rest.logs.insight.rapid7.com/exports/a782e81a-1414-47c4-a8c6-8dfb16ebfc17"
+        val submitted = """{"logs":["lk1"],"progress":0,"id":"a782e81a-1414-47c4-a8c6-8dfb16ebfc17","events":[],"links":[{"rel":"Self","href":"$exportJob"}]}"""
+        val polled = """{"state":"polled-job-state","links":[{"rel":"Self","href":"$exportJob"}]}"""
+        for ((tool, args) in listOf(
+            "logsearch_query_log" to mapOf("log_key" to "lk1", "time_range" to "today"),
+            "logsearch_query_logs" to mapOf("log_keys" to listOf("lk1"), "time_range" to "today"),
+        )) {
+            val h = harness(responses = listOf(HttpStatusCode.Accepted to submitted, HttpStatusCode.OK to polled))
+            val text = textOf(h.call(tool, args + ("export_format" to "csv")))
+            assertEquals(1, h.requests.size, "$tool: the export job must not be polled as a query")
+            assertTrue("a782e81a" in text && "polled-job-state" !in text, "$tool: $text")
+            assertFalse(UNFINISHED_QUERY_NOTE in text, "$tool: $text")
+        }
+    }
 }

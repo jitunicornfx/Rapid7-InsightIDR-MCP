@@ -64,10 +64,12 @@ class RawTextDownloadTest {
     }
 
     @Test
-    fun `read as an API document the same entry loses a member and has its key named`() {
-        // The contrast, so that the test above cannot be passing for some other reason.
+    fun `read as an API document the same entry loses a member and earns a notice`() {
+        // The contrast, so that the test above cannot be passing for some other reason. Until
+        // 2026-12-28 that notice named the key, too; it now counts it and names none.
         val asDocument = renderWithinBudget(oneEntry, ResultBudget(), ok = true)
-        assertTrue(hostileKey in asDocument.notice!!, asDocument.notice)
+        assertTrue("1 member of this response is NOT in the data block" in asDocument.notice!!, asDocument.notice)
+        assertFalse(hostileKey in asDocument.notice, asDocument.notice)
         assertFalse("\":1" in asDocument.text, asDocument.text)
 
         val asText = renderWithinBudget(oneEntry, ResultBudget(), ok = true, rawText = true)

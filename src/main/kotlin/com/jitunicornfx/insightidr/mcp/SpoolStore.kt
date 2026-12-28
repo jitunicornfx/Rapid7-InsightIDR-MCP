@@ -1,8 +1,15 @@
 package com.jitunicornfx.insightidr.mcp
 
+import java.io.Closeable
 import java.io.File
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.channels.SeekableByteChannel
+import java.nio.charset.StandardCharsets
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.OpenOption
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.AclEntry
@@ -14,9 +21,12 @@ import java.nio.file.attribute.FileAttribute
 import java.nio.file.attribute.GroupPrincipal
 import java.nio.file.attribute.PosixFilePermissions
 import java.nio.file.attribute.UserPrincipal
+import java.security.SecureRandom
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /** The spool directory exists, but this account cannot create a file in it. See [SpoolStore.prepareToWrite]. */
 class UnwritableSpoolDirectoryException(message: String, cause: Throwable) : IOException(message, cause)
@@ -29,8 +39,8 @@ class UnwritableSpoolDirectoryException(message: String, cause: Throwable) : IOE
  *
  * **The caller never supplies a path.** The spool tool's input schema has no path, file or
  * directory parameter at all, and every file name is generated here from a server-side label that
- * is sanitized to `[a-z0-9-]`, a UTC timestamp, and a JDK-generated unique suffix. There is no code
- * path from a tool argument to a filesystem location.
+ * is sanitized to `[a-z0-9-]`, a UTC timestamp, and a unique suffix drawn from [SecureRandom].
+ * There is no code path from a tool argument to a filesystem location.
  *
  * ## Privacy
  *
@@ -50,8 +60,10 @@ class UnwritableSpoolDirectoryException(message: String, cause: Throwable) : IOE
  * The directory is made private only when this server creates it. One that already exists was set up
  * by someone — deliberately, for all this server knows — so its permissions are left alone and it is
  * audited instead: [warn] is told if other users can get into it. The files inside are private
- * either way; what an open directory gives away is their names. It must still accept a file from this
- * account, which [prepareToWrite] checks before every run.
+ * either way, and their contents stay so: each file is written through the handle that created it
+ * ([newSpoolFile], [writePrivate]), never opened again by name. What an open directory gives away is
+ * their names, and one that others can write to lets them delete or rename the files. It must still
+ * accept a file from this account, which [prepareToWrite] checks before every run.
  *
  * [warn] defaults to stderr, never stdout, which carries the stdio JSON-RPC stream.
  */
@@ -164,7 +176,8 @@ class SpoolStore internal constructor(
     }
 
     /**
-     * A fresh, exclusively-created, uniquely-named spool file.
+     * A fresh, exclusively-created, uniquely-named spool file, OPEN: write it through
+     * [SpoolFile.channel], and close it when done.
      *
      * [label] is a server-derived hint (the first log key), never a caller-supplied path: it is
      * lower-cased and every character outside `[a-z0-9]` — including `.`, `/`, `\`, `:` and NUL —
@@ -172,32 +185,57 @@ class SpoolStore internal constructor(
      * [FILE_PREFIX] additionally guarantees the name can never equal a Windows reserved device name
      * (`CON`, `NUL`, `AUX`, `COM1`).
      *
-     * [Files.createTempFile] creates the file exclusively (`O_CREAT|O_EXCL`), so it cannot follow a
-     * pre-planted symlink or collide with a concurrent spool in `--http` mode, and it rejects a
-     * prefix containing a path separator outright. The file is private from the moment it exists.
+     * The file is created exclusively (`CREATE_NEW`, which is `O_CREAT|O_EXCL`, and not following a
+     * link), so it cannot follow a pre-planted symlink or collide with a concurrent spool in `--http`
+     * mode, and it is private from the moment it exists. The name's random part comes from
+     * [SecureRandom], as [Files.createTempFile]'s does.
+     *
+     * And it is handed back open, the channel that created it. Through 0.4.6 this returned only the
+     * path, and the spool tool opened the file again BY NAME (WRITE, TRUNCATE_EXISTING, following
+     * links). In a directory where another user can delete entries, they could put a symlink, or a
+     * file of their own, at that name in between, and every spooled event went into a file they can
+     * read. (Found by review 2026-12; not reproduced as a race.) Written through the handle that made
+     * it, the data goes to the file that was created private whatever happens to the name.
      */
-    fun newSpoolFile(label: String): Path {
+    fun newSpoolFile(label: String): SpoolFile {
         val dir = prepare()
         val safe = sanitizeLabel(label)
         val stamp = STAMP_FORMAT.format(Instant.now())
-        val file = privacy.createTempFile(dir, "$FILE_PREFIX$stamp-$safe-", FILE_SUFFIX)
-        privacy.verify(file)
-        // Belt and braces: prove containment even though createTempFile already guarantees it.
-        require(file.normalize().startsWith(dir.normalize())) {
-            "Refusing a spool path outside the spool directory."
+        val (file, channel) = privacy.createUnique(dir, "$FILE_PREFIX$stamp-$safe-", FILE_SUFFIX)
+        try {
+            privacy.verify(file)
+            // Belt and braces: prove containment even though the name is built from a sanitized label.
+            require(file.normalize().startsWith(dir.normalize())) {
+                "Refusing a spool path outside the spool directory."
+            }
+        } catch (e: IllegalArgumentException) {
+            bestEffort { channel.close() }
+            throw e
         }
-        return file
+        return SpoolFile(file, channel)
+    }
+
+    /** A spool file [newSpoolFile] created, and the channel it was created through. */
+    class SpoolFile internal constructor(val path: Path, val channel: SeekableByteChannel) : Closeable {
+        override fun close() = channel.close()
     }
 
     /**
      * Write [content] to a new private file at [file], replacing one that is already there. Used for
      * everything in the spool directory that is not a spool file — the manifest and the README —
      * so those are born private too.
+     *
+     * Written through the channel that creates the file, for the reason [newSpoolFile] is. Through
+     * 0.4.6 this created the file and then wrote it by name, and the manifest's name is predictable
+     * from the spool file's. A name someone puts back between the delete and the create is not
+     * written through: the create fails, and the caller reports the file as not written.
      */
     fun writePrivate(file: Path, content: String) {
         Files.deleteIfExists(file)
-        privacy.createFile(file)
-        Files.writeString(file, content, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)
+        privacy.createNew(file).use { channel ->
+            val bytes = ByteBuffer.wrap(content.toByteArray(StandardCharsets.UTF_8))
+            while (bytes.hasRemaining()) channel.write(bytes)
+        }
     }
 
     /** The manifest sidecar for [spool]: same name, `.manifest.json` in place of `.ndjson`. */
@@ -216,11 +254,51 @@ class SpoolStore internal constructor(
      * Best-effort and never throws, modelled on [UpdateInstaller.sweepStaleSidecars]. Unlike update
      * sidecars these are deliverables the user asked for, not abandoned debris, so the retention is
      * a day rather than an hour and an operator can disable sweeping entirely. [README_NAME] is
-     * never swept.
+     * never swept. [startRetention] is what runs it in production.
      */
     fun sweepStale(olderThanMillis: Long, now: Long = System.currentTimeMillis()) {
         sweepOlderThan(directory.toFile(), olderThanMillis, now) { name ->
             name.startsWith(FILE_PREFIX) && (name.endsWith(FILE_SUFFIX) || name.endsWith(MANIFEST_SUFFIX))
+        }
+    }
+
+    /**
+     * How long a spooled file is kept, in milliseconds, once [startRetention] has run; 0 while
+     * nothing sweeps this directory. What the spool tool's summary tells the model about it.
+     */
+    @Volatile
+    var retentionMillis: Long = 0
+        private set
+
+    /**
+     * Sweep files older than [olderThanMillis] now, and again every [intervalMillis] for as long as
+     * the process runs, on a daemon thread. Returns what stops the repeats, for tests; production
+     * never stops them.
+     *
+     * Through 0.4.6 the sweep ran once, at startup. An `--http` server, or a stdio session left up for
+     * days, kept every spooled file until it was restarted: tenant log data on disk for weeks past a
+     * retention presented as 24 hours, and a summary saying the file was "swept automatically after the
+     * configured retention period". (Found by review 2026-12.) An hour between sweeps keeps a file at
+     * most an hour past its retention, for a directory listing an hour; [sweepStale] never throws, so a
+     * repeat cannot end the schedule, and a run in progress is never swept: its file is written every
+     * page, and no retention is under an hour.
+     */
+    fun startRetention(olderThanMillis: Long, intervalMillis: Long = SWEEP_INTERVAL_MS): AutoCloseable {
+        require(olderThanMillis > 0 && intervalMillis > 0) { "retention and interval must be positive" }
+        retentionMillis = olderThanMillis
+        sweepStale(olderThanMillis)
+        val scheduler = Executors.newSingleThreadScheduledExecutor { task ->
+            Thread(task, "insightidr-spool-sweep").apply { isDaemon = true }
+        }
+        scheduler.scheduleWithFixedDelay(
+            { bestEffort { sweepStale(olderThanMillis) } },
+            intervalMillis,
+            intervalMillis,
+            TimeUnit.MILLISECONDS,
+        )
+        return AutoCloseable {
+            scheduler.shutdownNow()
+            retentionMillis = 0
         }
     }
 
@@ -316,10 +394,31 @@ class SpoolStore internal constructor(
             withFallback({ Files.createDirectories(dir, *directoryAttributes) }, { Files.createDirectories(dir) })
         }
 
-        fun createFile(file: Path) {
-            withFallback({ Files.createFile(file, *fileAttributes) }, { Files.createFile(file) })
+        /**
+         * Create [file], which must not exist yet, and return it open for writing. `CREATE_NEW` will
+         * not open what is already at the name, a symlink included, and `NOFOLLOW_LINKS` says so twice.
+         */
+        fun createNew(file: Path): SeekableByteChannel =
+            withFallback({ Files.newByteChannel(file, CREATE_NEW_FOR_WRITING, *fileAttributes) }, { Files.newByteChannel(file, CREATE_NEW_FOR_WRITING) })
+
+        /**
+         * [createNew] on a name of [prefix], a random part and [suffix] in [dir], trying another name
+         * while one is taken: what [Files.createTempFile] does, but keeping the channel it creates the
+         * file with, which [Files.createTempFile] closes.
+         */
+        fun createUnique(dir: Path, prefix: String, suffix: String): Pair<Path, SeekableByteChannel> {
+            repeat(UNIQUE_NAME_ATTEMPTS) {
+                val file = dir.resolve(prefix + java.lang.Long.toUnsignedString(RANDOM.nextLong()) + suffix)
+                try {
+                    return file to createNew(file)
+                } catch (_: FileAlreadyExistsException) {
+                    // Taken: by an earlier run, or by someone guessing. Another name.
+                }
+            }
+            throw FileAlreadyExistsException(dir.toString(), null, "no unused spool file name after $UNIQUE_NAME_ATTEMPTS attempts")
         }
 
+        /** For the write probe only, which holds no data: closed as soon as it is made, and deleted. */
         fun createTempFile(dir: Path, prefix: String, suffix: String): Path =
             withFallback({ Files.createTempFile(dir, prefix, suffix, *fileAttributes) }, { Files.createTempFile(dir, prefix, suffix) })
 
@@ -349,8 +448,10 @@ class SpoolStore internal constructor(
             val others = runCatching { if (owner == null) posixOthers(dir) else aclOthers(dir, owner) }.getOrNull() ?: return
             if (others.isEmpty()) return
             val exposed = if (bornPrivate) {
-                "Spooled files are created private to the user running this server, but their NAMES (which " +
-                    "include a log key and a timestamp) are visible to anyone who can list the directory."
+                "Spooled files are created private to the user running this server and written only through " +
+                    "the handle that created them, so their contents stay private. But their NAMES (which " +
+                    "include a log key and a timestamp) are visible to anyone who can list the directory, and " +
+                    "anyone who can write to it can delete or rename them."
             } else {
                 "This server is running elevated, so spooled files inherit the directory's ACL: they are " +
                     "open to the same accounts."
@@ -386,6 +487,10 @@ class SpoolStore internal constructor(
         companion object {
             private val OWNER_ONLY_DIRECTORY = PosixFilePermissions.fromString("rwx------")
             private val OWNER_ONLY_FILE = PosixFilePermissions.fromString("rw-------")
+            private val CREATE_NEW_FOR_WRITING: Set<OpenOption> =
+                setOf(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
+            private val RANDOM = SecureRandom()
+            private const val UNIQUE_NAME_ATTEMPTS = 100
 
             /** No restriction at all: what a volume that ignores permissions amounts to. */
             internal fun none(warn: (String) -> Unit) = Privacy(emptyArray(), emptyArray(), owner = null, warn = warn)
@@ -484,6 +589,9 @@ class SpoolStore internal constructor(
         private const val PROBE_PREFIX = "insightidr-mcp-write-probe-"
         private const val PROBE_SUFFIX = ".tmp"
 
+        /** How often [startRetention] sweeps after the first sweep, at startup. */
+        const val SWEEP_INTERVAL_MS = 3_600_000L
+
         /** Refuse to start a spool when the volume has less headroom than this. */
         const val MIN_FREE_BYTES = 256L * 1024 * 1024
 
@@ -506,7 +614,8 @@ class SpoolStore internal constructor(
             They may also contain sensitive tenant data, so they are created readable only by the
             user running the server. Files older than the configured retention
             (${Config.ENV_SPOOL_RETENTION_HOURS}, default ${Config.DEFAULT_SPOOL_RETENTION_HOURS}h)
-            are deleted at startup — copy anything you need to keep somewhere else.
+            are deleted at startup and every hour while the server runs — copy anything you
+            need to keep somewhere else.
         """.trimIndent()
 
         @Volatile

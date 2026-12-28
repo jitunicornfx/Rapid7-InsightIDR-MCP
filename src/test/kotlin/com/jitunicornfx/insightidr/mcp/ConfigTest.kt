@@ -340,6 +340,23 @@ class ConfigTest {
     }
 
     @Test
+    fun `trusted proxies are address literals only, canonical, and anything else stops the server`() {
+        assertEquals(emptyList(), configWith().httpTrustedProxies, "none by default: no forwarding header is believed")
+        assertEquals(
+            listOf("127.0.0.1", "0:0:0:0:0:0:0:1"),
+            configWith(Config.ENV_HTTP_TRUSTED_PROXIES to " 127.0.0.1 , ,::1, [0:0:0:0:0:0:0:1] ").httpTrustedProxies,
+            "trimmed, blanks dropped, canonical so that ::1 and its long form are one entry",
+        )
+        // A name would have to be resolved before it could be compared with a peer; a range is not
+        // supported. Dropped in silence, either would leave every client sharing the proxy's budget.
+        for (bad in listOf("proxy.corp.example", "localhost", "10.0.0.0/8", "127.0.0.1:8080", "300.1.1.1")) {
+            val message = rejected(Config.ENV_HTTP_TRUSTED_PROXIES to "127.0.0.1,$bad")
+            assertTrue(Config.ENV_HTTP_TRUSTED_PROXIES in message && "entry 2" in message, message)
+            assertFalse(bad in message, "the value is not repeated: $message")
+        }
+    }
+
+    @Test
     fun `a rejected number is never repeated in the message`() {
         // Someone will paste the API key into the wrong variable one day.
         val message = rejected(Config.ENV_TIMEOUT_MS to "sk-live-0123456789abcdef")

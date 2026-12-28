@@ -17,6 +17,9 @@ import kotlinx.serialization.json.JsonPrimitive
  * the fields of the class, so they are found by counting.
  *
  * No fixture in this project repeats a key, which does not show that the API never does.
+ *
+ * [keys] are API data, from any object at any depth, and are counted by the notice that reports this,
+ * never printed in it: see `repeatedKeysNotice`.
  */
 internal class RepeatedKeys(val dropped: Long, val keys: List<String>)
 

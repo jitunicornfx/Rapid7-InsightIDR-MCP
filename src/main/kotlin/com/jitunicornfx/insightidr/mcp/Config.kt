@@ -105,6 +105,17 @@ data class Config(
      */
     val httpAuthToken: String? = null,
     /**
+     * Reverse proxies, as IP address literals in canonical form, whose `X-Forwarded-For` the `--http`
+     * transport believes when counting failed bearer attempts per client. Empty by default: no
+     * forwarding header is believed, and behind a proxy every client shares the proxy's one lockout
+     * budget, so one client guessing wrong tokens locks out all of them. See [limiterKey] for which
+     * hop is used, and why a listed proxy must set the header rather than pass the client's through.
+     *
+     * Setting this declares a proxied deployment, so the server then refuses to start without
+     * [httpAuthToken], loopback bind or not (see `unauthenticatedExposure`).
+     */
+    val httpTrustedProxies: List<String> = emptyList(),
+    /**
      * Whether the startup check for a newer GitHub release is disabled. The check is best-effort,
      * unauthenticated, and never blocks startup; set [ENV_DISABLE_UPDATE_CHECK] to a truthy value
      * (`1`, `true`, `yes`) in air-gapped or egress-restricted deployments to skip it entirely.
@@ -162,6 +173,7 @@ data class Config(
         const val ENV_TIMEOUT_MS = "INSIGHTIDR_TIMEOUT_MS"
         const val ENV_HTTP_ALLOWED_ORIGINS = "INSIGHTIDR_HTTP_ALLOWED_ORIGINS"
         const val ENV_HTTP_TOKEN = "INSIGHTIDR_HTTP_TOKEN"
+        const val ENV_HTTP_TRUSTED_PROXIES = "INSIGHTIDR_HTTP_TRUSTED_PROXIES"
 
         /**
          * Shortest bearer token accepted. Failed attempts are throttled per client address, but a
@@ -356,6 +368,20 @@ data class Config(
                 }
             }
 
+            // Address literals only, never names: a name would have to be resolved to compare it with
+            // a peer, and a resolver is not something to take a trust decision from. An entry that is
+            // not one stops the server, as for the origins: dropped in silence, the operator would
+            // believe the proxy listed while every client still shared its lockout budget.
+            val httpTrustedProxies = env[ENV_HTTP_TRUSTED_PROXIES].orEmpty()
+                .split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                .mapIndexed { index, entry ->
+                    canonicalIpLiteral(entry) ?: throw IllegalStateException(
+                        "$ENV_HTTP_TRUSTED_PROXIES entry ${index + 1} is not an IP address. Each must be an " +
+                            "address literal such as 127.0.0.1 or ::1; host names and ranges are not accepted.",
+                    )
+                }
+                .distinct()
+
             val updateCheckDisabled = switch(env, ENV_DISABLE_UPDATE_CHECK)
             val autoUpdateDisabled = switch(env, ENV_DISABLE_AUTO_UPDATE)
 
@@ -405,6 +431,7 @@ data class Config(
                 v1BaseUrl = v1BaseUrl,
                 httpAllowedOrigins = httpAllowedOrigins,
                 httpAuthToken = httpAuthToken,
+                httpTrustedProxies = httpTrustedProxies,
                 updateCheckDisabled = updateCheckDisabled,
                 autoUpdateDisabled = autoUpdateDisabled,
                 configWarnings = warnings,

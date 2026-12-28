@@ -2,6 +2,8 @@ package com.jitunicornfx.insightidr.mcp
 
 import com.jitunicornfx.insightidr.mcp.Rapid7Client.ApiResponse
 import com.jitunicornfx.insightidr.mcp.tools.LS_DEFAULT_POLL_TIMEOUT_MS
+import com.jitunicornfx.insightidr.mcp.tools.LS_POLL_INTERVAL_MS
+import com.jitunicornfx.insightidr.mcp.tools.awaitQueryCompletion
 import com.jitunicornfx.insightidr.mcp.tools.LS_MAX_POLL_TIMEOUT_MS
 import com.jitunicornfx.insightidr.mcp.tools.continuationLink
 import com.jitunicornfx.insightidr.mcp.tools.eventsPage
@@ -13,12 +15,20 @@ import com.jitunicornfx.insightidr.mcp.tools.notingUnfinishedQuery
 import com.jitunicornfx.insightidr.mcp.tools.pollArgs
 import com.jitunicornfx.insightidr.mcp.tools.requireTimeWindow
 import com.jitunicornfx.insightidr.mcp.tools.withoutPagination
+import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.respond
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.headersOf
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import java.lang.management.ManagementFactory
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -204,5 +214,52 @@ class LogSearchSupportTest {
         }.pollArgs()
         assertEquals(false, wait)
         assertEquals(LS_MAX_POLL_TIMEOUT_MS, timeout)
+    }
+
+    /**
+     * A client whose every request takes [latencyMs] and answers a query still running, and the count
+     * of requests it was sent: MockEngine's own history has only the ones that were answered.
+     */
+    private fun slowClient(latencyMs: Long): Pair<Rapid7Client, AtomicInteger> {
+        val sent = AtomicInteger()
+        val engine = MockEngine {
+            sent.incrementAndGet()
+            delay(latencyMs)
+            respond(
+                content = """{"id":"cont-1","links":[{"rel":"Self","href":"$selfHref"}]}""",
+                status = HttpStatusCode.Accepted,
+                headers = headersOf(HttpHeaders.ContentType, "application/json"),
+            )
+        }
+        val config = Config(apiKey = "test-key", region = Region.US, baseUrl = "https://us.api.insight.rapid7.com", requestTimeoutMillis = 60_000)
+        return Rapid7Client(config, engine) to sent
+    }
+
+    private val selfHref = "https://us.rest.logs.insight.rapid7.com/query/cont-1"
+    private val stillRunning = ApiResponse(202, true, """{"id":"cont-1","links":[{"rel":"Self","href":"$selfHref"}]}""", "application/json")
+
+    @Test
+    fun `the poll budget counts the time each poll takes, not only the sleeps between them`() = runBlocking {
+        // Through 0.4.6 only the 500 ms sleeps counted: a 1 s budget was two polls however long they
+        // took, here 2 x (500 + 800) = 2.6 s. Now the call ends at most one poll interval past the
+        // budget, and hands back the last response, whose Self link is still the way to resume.
+        val (client, sent) = slowClient(latencyMs = 800)
+        val started = System.nanoTime()
+        val result = client.awaitQueryCompletion(stillRunning, waitForCompletion = true, maxWaitMillis = 1_000)
+        val tookMs = (System.nanoTime() - started) / 1_000_000
+        assertTrue(tookMs < 1_000 + LS_POLL_INTERVAL_MS + 300, "took ${tookMs}ms for a 1000ms budget")
+        assertEquals(selfHref, continuationLink(result.body), "the response handed back can still be resumed")
+        assertEquals(1, sent.get(), "one poll was made, and abandoned when it did not answer in time")
+    }
+
+    @Test
+    fun `a short poll budget still polls once, as it did when only the sleeps were counted`() = runBlocking {
+        val (client, sent) = slowClient(latencyMs = 0)
+        val _ = client.awaitQueryCompletion(stillRunning, waitForCompletion = true, maxWaitMillis = LS_POLL_INTERVAL_MS)
+        assertEquals(1, sent.get())
+
+        val (none, noneSent) = slowClient(latencyMs = 0)
+        val _ = none.awaitQueryCompletion(stillRunning, waitForCompletion = true, maxWaitMillis = 0)
+        assertEquals(0, noneSent.get(), "poll_timeout_ms=0 does not poll")
     }
 }

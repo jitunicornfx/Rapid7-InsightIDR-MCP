@@ -32,6 +32,7 @@ fun Server.registerLogSearchQueryTools(client: Rapid7Client) {
         },
     ) { args ->
         val (wait, timeout) = args.pollArgs()
+        val exporting = args.stringOrNull("export_format") != null
         requireTimeWindow(args)
         client.submitLogSearchQuery(
             HttpMethod.Get,
@@ -44,7 +45,8 @@ fun Server.registerLogSearchQueryTools(client: Rapid7Client) {
             ) + timeWindowQuery(args) + queryResultQuery(args),
             wait = wait,
             timeout = timeout,
-        ).notingUnfinishedQuery(exporting = args.stringOrNull("export_format") != null).toToolResult()
+            exporting = exporting,
+        ).notingUnfinishedQuery(exporting = exporting).toToolResult()
     }
 
     apiTool(
@@ -64,6 +66,7 @@ fun Server.registerLogSearchQueryTools(client: Rapid7Client) {
         },
     ) { args ->
         val (wait, timeout) = args.pollArgs()
+        val exporting = args.stringOrNull("export_format") != null
         requireTimeWindow(args)
         val body = buildJsonObject {
             putOpt("logs", args.arrayOrNull("log_keys"))
@@ -79,7 +82,8 @@ fun Server.registerLogSearchQueryTools(client: Rapid7Client) {
             jsonBody = body,
             wait = wait,
             timeout = timeout,
-        ).notingUnfinishedQuery(exporting = args.stringOrNull("export_format") != null).toToolResult()
+            exporting = exporting,
+        ).notingUnfinishedQuery(exporting = exporting).toToolResult()
     }
 
     apiTool(
@@ -294,6 +298,9 @@ fun Server.registerLogSearchQueryTools(client: Rapid7Client) {
     apiTool(
         name = "logsearch_replace_saved_query",
         description = "Replace a Log Search saved query (PUT). All fields are replaced with the provided values.",
+        // A PUT replaces the whole object, and what it had before is not kept anywhere: a client that
+        // confirms destructive tools should confirm this one, as it does replace_community_threat_indicators.
+        destructive = true,
         inputSchema = toolSchema("saved_query_id", "name", "statement") {
             stringParam("saved_query_id", "The id of the saved query to replace.")
             stringParam("name", "The new name for the saved query.")

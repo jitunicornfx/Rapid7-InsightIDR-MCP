@@ -73,7 +73,7 @@ private val SEARCHABLE_FIELD_OPERATORS = linkedMapOf(
     "alert_mitre_t_codes" to "EQUALS",
 )
 
-/** Fields the `_search` endpoint allows sorting on (per the v2 spec's field table). */
+/** Fields `GET /investigations` and `_search` allow sorting on (v2 spec 2.3.1.0; both list the same five). */
 private val SORTABLE_FIELDS = listOf(
     "created_time", "priority", "rrn",
     "alerts_most_recent_created_time", "alerts_most_recent_detection_created_time",
@@ -141,7 +141,8 @@ fun Server.registerInvestigationV2Tools(client: Rapid7Client) {
     apiTool(
         name = "list_investigations",
         description = "List InsightIDR investigations (API v2). Supports filtering by status, source, " +
-            "priority, assignee, tags, and a time window, with pagination and sorting.",
+            "priority, assignee, tags, and a time window, with pagination and sorting. Without start_time " +
+            "the API returns only investigations created in the last 28 days.",
         readOnly = true,
         inputSchema = toolSchema {
             pagingParams("Number of investigations per page (max 100). Defaults to 20.", maxSize = 100, defaultSize = 20)
@@ -153,10 +154,24 @@ fun Server.registerInvestigationV2Tools(client: Rapid7Client) {
             )
             stringParam("priorities", "Comma-separated priorities to include (UNSPECIFIED, LOW, MEDIUM, HIGH, CRITICAL).")
             stringParam("assignee_email", "Filter to investigations assigned to this user email.")
-            stringParam("start_time", "ISO-8601 timestamp; only investigations created at/after this time.")
-            stringParam("end_time", "ISO-8601 timestamp; only investigations created at/before this time.")
+            // The three defaults below are the v2 spec's (2.3.1.0) for GET /investigations; the server
+            // sends none of them, so the API's own apply. Not measured live. Left unsaid, "only
+            // investigations created at/after this time" read as no lower bound when omitted, and a
+            // question about an older open investigation got a confident "there is none".
+            stringParam(
+                "start_time",
+                "ISO-8601 timestamp; only investigations created at/after this time. Defaults to 28 days ago.",
+            )
+            stringParam(
+                "end_time",
+                "ISO-8601 timestamp; only investigations created at/before this time. Defaults to the current time.",
+            )
             stringParam("tags", "Comma-separated tags to filter by.")
-            stringParam("sort", "Sort expression, e.g. 'created_time,DESC'.")
+            stringParam(
+                "sort",
+                "Sort expression 'field,ASC|DESC' (${SORTABLE_FIELDS.joinToString(", ")}), e.g. " +
+                    "'created_time,DESC'. Defaults to 'priority,DESC'.",
+            )
             booleanParam(MULTI_CUSTOMER_ARG, MULTI_CUSTOMER_DESC)
         },
     ) { args ->
@@ -252,7 +267,11 @@ fun Server.registerInvestigationV2Tools(client: Rapid7Client) {
             stringParam("status", "New status.", enum = STATUS_VALUES)
             stringParam("priority", "New priority.", enum = PRIORITY_VALUES)
             stringParam("disposition", "New disposition.", enum = DISPOSITION_PATH_VALUES)
-            stringParam("assignee_email", "Email of the user to assign; use an empty string to unassign.")
+            stringParam(
+                "assignee_email",
+                "Email of the user to assign; use an empty string to unassign. Omitted or null leaves the " +
+                    "assignee unchanged.",
+            )
             stringParam(
                 "threat_command_close_reason",
                 "Threat Command close reason (only for Threat Command investigations being closed).",
@@ -268,11 +287,17 @@ fun Server.registerInvestigationV2Tools(client: Rapid7Client) {
             putOpt("status", args.stringOrNull("status"))
             putOpt("priority", args.stringOrNull("priority"))
             putOpt("disposition", args.stringOrNull("disposition"))
-            // Per the spec, unassigning requires assignee.email = null; an empty string maps to that.
-            if ("assignee_email" in args) {
-                val email = args.stringOrNull("assignee_email")
+            // Per the spec, unassigning requires assignee.email = null; an empty (or blank) STRING maps to
+            // that. JSON null does not: it means "not given", as it does for every other optional argument
+            // here, and clients that serialize every schema property send it for the ones the model left
+            // out - which, read as "unassign", removed the analyst from an investigation that was only
+            // being renamed. Anything else that is not a string is refused rather than guessed at.
+            args.elementOrNull("assignee_email")?.let { email ->
+                require(email is JsonPrimitive && email.isString) {
+                    "'assignee_email' must be a string: an email to assign, or an empty string to unassign."
+                }
                 putJsonObject("assignee") {
-                    if (email.isNullOrBlank()) put("email", JsonNull) else put("email", email)
+                    if (email.content.isBlank()) put("email", JsonNull) else put("email", email.content)
                 }
             }
             putOpt("threat_command_close_reason", args.stringOrNull("threat_command_close_reason"))

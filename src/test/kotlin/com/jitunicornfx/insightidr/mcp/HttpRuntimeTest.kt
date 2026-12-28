@@ -78,6 +78,7 @@ class HttpRuntimeTest {
         update: UpdateChecker.Result? = null,
         sessionIdleTimeout: Duration = HTTP_SESSION_IDLE_TIMEOUT,
         maxSessions: Int = HTTP_MAX_SESSIONS,
+        host: String = "127.0.0.1",
     ): String = runBlocking {
         val realErr = System.err
         val captured = ByteArrayOutputStream()
@@ -86,7 +87,7 @@ class HttpRuntimeTest {
             buildHttpRuntime(
                 Rapid7Client(config, MockEngine { respond("{}", HttpStatusCode.OK) }),
                 config,
-                "127.0.0.1",
+                host,
                 0,
                 notifyGraceMillis = notifyGraceMillis,
                 sessionIdleTimeout = sessionIdleTimeout,
@@ -433,6 +434,91 @@ class HttpRuntimeTest {
         } finally {
             built.shutdown()
         }
+    }
+
+    @Test
+    fun `behind a trusted proxy, one client's wrong tokens do not lock out the others`() = runBlocking {
+        // Every request arrives from the proxy. Keyed on the peer alone, about 20 wrong tokens a minute
+        // from anyone who can reach the proxy kept every client, valid token and all, on 429.
+        val base = start(tokenConfig.copy(httpTrustedProxies = listOf("127.0.0.1")))
+        val guesser = HttpHeaders.XForwardedFor to "203.0.113.1"
+        repeat(HttpSecurity.DEFAULT_MAX_AUTH_FAILURES) {
+            assertEquals(HttpStatusCode.Unauthorized, status(base, guesser, HttpHeaders.Authorization to "Bearer guess-$it"))
+        }
+        val auth = HttpHeaders.Authorization to "Bearer $token"
+        assertEquals(HttpStatusCode.TooManyRequests, status(base, guesser, auth), "the guesser is locked out")
+        assertEquals(HttpStatusCode.OK, status(base, HttpHeaders.XForwardedFor to "203.0.113.2", auth), "and nobody else is")
+    }
+
+    @Test
+    fun `behind a proxy nobody listed, the lockout is the proxy's, as documented`() = runBlocking {
+        // Forwarding headers are anyone's to write, so without the setting they are never believed: a
+        // guesser could otherwise give itself a fresh budget with every request.
+        val base = start(tokenConfig)
+        repeat(HttpSecurity.DEFAULT_MAX_AUTH_FAILURES) {
+            status(base, HttpHeaders.XForwardedFor to "203.0.113.$it", HttpHeaders.Authorization to "Bearer guess-$it")
+        }
+        assertEquals(
+            HttpStatusCode.TooManyRequests,
+            status(base, HttpHeaders.XForwardedFor to "203.0.113.200", HttpHeaders.Authorization to "Bearer $token"),
+        )
+    }
+
+    @Test
+    fun `with no token, a request relayed by a proxy is refused on every path`() = runBlocking {
+        val base = start(config)
+        for (path in listOf(STREAMABLE_HTTP_PATH, LEGACY_SSE_PATH, DEPRECATED_ROOT_SSE_PATH)) {
+            assertEquals(HttpStatusCode.Forbidden, status("$base$path", HttpHeaders.XForwardedFor to "203.0.113.7"), path)
+        }
+        assertTrue("proxy" in startupLog, "the warning says so: $startupLog")
+    }
+
+    @Test
+    fun `legacy sse streams are capped, across both paths, and a closed one makes room`() = runBlocking {
+        // Each stream holds a whole server with every tool. The cap given for Streamable HTTP used to
+        // stop at Streamable HTTP; these streams had no limit at all.
+        val base = start(tokenConfig, maxSessions = 1)
+        val auth = HttpHeaders.Authorization to "Bearer $token"
+        val stream = HttpClient(OkHttp) { expectSuccess = false }
+        try {
+            withTimeout(10_000) {
+                stream.prepareGet("$base$LEGACY_SSE_PATH") {
+                    header(auth.first, auth.second)
+                    header(HttpHeaders.Accept, "text/event-stream")
+                }.execute { response ->
+                    assertEquals(HttpStatusCode.OK, response.status)
+                    val channel = response.bodyAsChannel()
+                    var line: String? = ""
+                    while (line != null && "sessionId=" !in line) line = channel.readLine()
+                    assertNotNull(line, "the endpoint event names the session, so the session exists now")
+                    assertEquals(HttpStatusCode.ServiceUnavailable, status("$base$LEGACY_SSE_PATH", auth))
+                    assertEquals(HttpStatusCode.ServiceUnavailable, status("$base$DEPRECATED_ROOT_SSE_PATH", auth), "one budget for both paths")
+                    // Streamable HTTP has its own budget, and the legacy one does not spend it.
+                    val streamable = http.post("$base$STREAMABLE_HTTP_PATH") {
+                        header(auth.first, auth.second)
+                        header(HttpHeaders.Accept, "application/json, text/event-stream")
+                        contentType(ContentType.Application.Json)
+                        setBody(initialize)
+                    }
+                    assertEquals(HttpStatusCode.OK, streamable.status, streamable.bodyAsText())
+                }
+            }
+        } finally {
+            stream.close()
+        }
+        val admitted = withTimeoutOrNull(10_000) {
+            while (status("$base$DEPRECATED_ROOT_SSE_PATH", auth) != HttpStatusCode.OK) delay(100)
+            true
+        }
+        assertEquals(true, admitted, "the closed stream's place is free again")
+    }
+
+    @Test
+    fun `localhost is bound as 127_0_0_1, never resolved`() = runBlocking {
+        val base = start(tokenConfig, host = "localhost")
+        assertEquals("127.0.0.1", runtime!!.bindHost)
+        assertEquals("127.0.0.1", runtime!!.engine.engine.resolvedConnectors().first().host)
+        assertEquals(HttpStatusCode.OK, status(base, HttpHeaders.Authorization to "Bearer $token"))
     }
 
     @Test

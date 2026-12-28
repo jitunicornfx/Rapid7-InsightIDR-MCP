@@ -140,4 +140,22 @@ class LogSearchAuditToolsTest {
         h.call("logsearch_audit_get_export_job", mapOf("export_job_id" to "ex1"))
         assertEquals("/audit/exports/ex1", h.lastRequest.url.encodedPath)
     }
+
+    @Test
+    fun `an audit export with the default polling makes one request and hands back the 202 that names the job`() = runBlocking {
+        // As for the ordinary query tools: the 202's rel="Self" link is the export job's, read with
+        // logsearch_audit_get_export_job, and the default wait_for_completion=true must not poll it.
+        val exportJob = "https://us.rest.logs.insight.rapid7.com/audit/exports/a782e81a-1414-47c4-a8c6-8dfb16ebfc17"
+        val submitted = """{"logs":["al1"],"progress":0,"id":"a782e81a","events":[],"links":[{"rel":"Self","href":"$exportJob"}]}"""
+        val polled = """{"state":"polled-job-state","links":[{"rel":"Self","href":"$exportJob"}]}"""
+        for ((tool, args) in listOf(
+            "logsearch_audit_query_log" to mapOf("log_key" to "al1", "time_range" to "today"),
+            "logsearch_audit_query_logs" to mapOf("log_keys" to listOf("al1"), "time_range" to "today"),
+        )) {
+            val h = harness(responses = listOf(HttpStatusCode.Accepted to submitted, HttpStatusCode.OK to polled))
+            val text = (h.call(tool, args + ("export_format" to "csv")).content.first() as TextContent).text
+            assertEquals(1, h.requests.size, "$tool: the export job must not be polled as a query")
+            assertTrue("a782e81a" in text && "polled-job-state" !in text, "$tool: $text")
+        }
+    }
 }

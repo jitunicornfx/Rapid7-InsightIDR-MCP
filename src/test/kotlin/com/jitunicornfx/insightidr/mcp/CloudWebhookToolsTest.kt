@@ -7,6 +7,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class CloudWebhookToolsTest {
@@ -76,5 +77,31 @@ class CloudWebhookToolsTest {
         val h = harness()
         val result = h.call("add_cloud_webhook_validation", mapOf("webhook_rrn" to "wh1"))
         assertTrue(result.isError == true)
+    }
+
+    @Test
+    fun `the tools that overwrite where a webhook sends data, or how it authenticates, are annotated destructive`() = runBlocking {
+        val annotations = harness().tools().associate { it.name to it.annotations?.destructiveHint }
+        assertEquals(true, annotations["update_cloud_webhook"])
+        assertEquals(true, annotations["update_cloud_webhook_validation"])
+        assertEquals(true, annotations["delete_cloud_webhook"])
+        assertEquals(true, annotations["delete_cloud_webhook_validation"])
+        // Adding is additive.
+        assertEquals(false, annotations["create_cloud_webhook"])
+        assertEquals(false, annotations["add_cloud_webhook_validation"])
+        assertNull(annotations["list_cloud_webhooks"])
+    }
+
+    @Test
+    fun `an update with neither name nor url is refused instead of sending an empty patch`() = runBlocking {
+        val h = harness()
+        for (args in listOf(mapOf("webhook_rrn" to "wh1"), mapOf("webhook_rrn" to "wh1", "name" to null, "url" to null))) {
+            val result = h.call("update_cloud_webhook", args)
+            assertTrue(result.isError == true, "$args")
+        }
+        assertEquals(0, h.requests.size, "PATCH {} must not be sent")
+
+        h.call("update_cloud_webhook", mapOf("webhook_rrn" to "wh1", "url" to "https://x.test/new"))
+        assertEquals("https://x.test/new", h.lastBodyJson()["url"]!!.jsonPrimitive.content)
     }
 }

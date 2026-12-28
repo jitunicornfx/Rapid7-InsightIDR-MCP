@@ -195,6 +195,47 @@ class InvestigationToolsV2Test {
     }
 
     @Test
+    fun `update_investigation leaves the assignee alone when assignee_email is null`() = runBlocking {
+        // Clients that serialize every schema property send null for the ones the model left out. That
+        // used to become assignee.email = null - the spec's unassign - on what was only a rename.
+        val h = harness()
+        val result = h.call("update_investigation", mapOf("id" to "id1", "title" to "New title", "assignee_email" to null))
+        assertFalse(result.isError == true)
+        val body = h.lastBodyJson()
+        assertEquals("New title", body["title"]!!.jsonPrimitive.content)
+        assertNull(body["assignee"], "null means not given: $body")
+
+        h.call("update_investigation", mapOf("id" to "id1", "assignee_email" to "  "))
+        assertEquals(JsonNull, h.lastBodyJson()["assignee"]!!.jsonObject["email"], "a blank string still unassigns")
+        h.call("update_investigation", mapOf("id" to "id1", "assignee_email" to "sec@corp.com"))
+        assertEquals("sec@corp.com", h.lastBodyJson()["assignee"]!!.jsonObject["email"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `update_investigation refuses an assignee_email that is not a string rather than unassigning`() = runBlocking {
+        val h = harness()
+        for (value in listOf<Any>(emptyMap<String, Any>(), 5, true)) {
+            val result = h.call("update_investigation", mapOf("id" to "id1", "assignee_email" to value))
+            assertTrue(result.isError == true, "$value")
+            assertTrue("must be a string" in (result.content.first() as TextContent).text)
+        }
+        assertEquals(0, h.requests.size, "nothing may be sent")
+    }
+
+    @Test
+    fun `list_investigations states the API's defaults for the time window and sort`() = runBlocking {
+        // From the v2 spec (2.3.1.0). Unsaid, an omitted start_time read as "no lower bound", and a
+        // question about an older investigation got "there is none".
+        val tool = harness().tools().single { it.name == "list_investigations" }
+        val props = tool.inputSchema.properties!!
+        fun desc(name: String) = props[name]!!.jsonObject["description"]!!.jsonPrimitive.content
+        assertTrue("Defaults to 28 days ago" in desc("start_time"), desc("start_time"))
+        assertTrue("Defaults to the current time" in desc("end_time"), desc("end_time"))
+        assertTrue("Defaults to 'priority,DESC'" in desc("sort"), desc("sort"))
+        assertTrue("last 28 days" in tool.description.orEmpty(), tool.description)
+    }
+
+    @Test
     fun `set_investigation_status puts to the status path`() = runBlocking {
         val h = harness()
         h.call("set_investigation_status", mapOf("id" to "id1", "status" to "CLOSED", "disposition" to "BENIGN"))

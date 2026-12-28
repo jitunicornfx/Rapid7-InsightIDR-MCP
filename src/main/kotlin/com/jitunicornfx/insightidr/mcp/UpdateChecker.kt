@@ -7,6 +7,8 @@ import io.ktor.client.plugins.*
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
+import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -14,6 +16,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import java.io.ByteArrayOutputStream
 
 /**
  * Checks the project's GitHub repository for a newer release than the running server.
@@ -41,8 +44,12 @@ object UpdateChecker {
     const val MAX_TAG_LENGTH = 64
 
     /**
-     * Largest response body inspected. A release payload is a few KB; anything beyond this is
-     * refused unread rather than buffered, so a hostile or runaway endpoint cannot exhaust memory.
+     * Largest response body inspected. A release payload is a few KB; anything beyond this is not
+     * buffered, so a hostile or runaway endpoint cannot exhaust memory. A body that declares a larger
+     * Content-Length is refused unread; one that declares none (chunked) is read as a stream and
+     * abandoned as soon as it passes this, so at most this much plus one read is ever held
+     * ([readCapped]). Until 2026-12-28 the check used `get()`, which buffers the whole body before
+     * returning, and only the declared length was capped.
      */
     const val MAX_BODY_BYTES = 1_000_000L
 
@@ -143,25 +150,66 @@ object UpdateChecker {
     }
 
     /**
-     * Compare two dotted version strings numerically, ignoring a leading `v` and any pre-release
-     * suffix (e.g. `1.2.3-rc1` compares as `1.2.3`). Returns a negative number when [a] precedes
-     * [b], zero when they are equivalent, positive when [a] is newer. Missing components count as 0,
-     * so `0.1` and `0.1.0` are equal. Non-numeric components are treated as 0 rather than throwing.
+     * Compare two dotted version strings, ignoring a leading `v`. Returns a negative number when [a]
+     * precedes [b], zero when they are equivalent, positive when [a] is newer.
+     *
+     *  - The numeric parts compare numerically. Missing components count as 0, so `0.1` and `0.1.0`
+     *    are equal; non-numeric components are treated as 0 rather than throwing.
+     *  - A `-` pre-release suffix follows SemVer precedence: `1.2.3-rc1` comes BEFORE `1.2.3`, and two
+     *    suffixes compare identifier by identifier ([comparePreRelease]). Until 2026-12-28 the suffix
+     *    was dropped, so `1.2.3-rc1` equalled `1.2.3`: a server running a release candidate was never
+     *    offered the final release of the same number, since only a strictly newer one is offered.
+     *  - `+` build metadata is ignored, as SemVer says, so `0.1.6+build5` equals `0.1.6`.
      */
     internal fun compareVersions(a: String, b: String): Int {
-        fun parts(v: String): List<Int> =
-            v.trim().removePrefix("v").removePrefix("V")
-                .substringBefore('-').substringBefore('+')
-                .split('.')
-                .map { it.trim().toIntOrNull() ?: 0 }
+        fun parse(v: String): Pair<List<Int>, String?> {
+            val core = v.trim().removePrefix("v").removePrefix("V").substringBefore('+')
+            val numbers = core.substringBefore('-').split('.').map { it.trim().toIntOrNull() ?: 0 }
+            val preRelease = if ('-' in core) core.substringAfter('-').takeIf { it.isNotEmpty() } else null
+            return numbers to preRelease
+        }
 
-        val pa = parts(a)
-        val pb = parts(b)
+        val (pa, preA) = parse(a)
+        val (pb, preB) = parse(b)
         for (i in 0 until maxOf(pa.size, pb.size)) {
             val cmp = (pa.getOrElse(i) { 0 }).compareTo(pb.getOrElse(i) { 0 })
             if (cmp != 0) return cmp
         }
-        return 0
+        return comparePreRelease(preA, preB)
+    }
+
+    /**
+     * SemVer 2.0.0 precedence between two pre-release suffixes, null meaning "no suffix". A version
+     * without one is newer than the same version with one. Otherwise the dot-separated identifiers
+     * compare in turn: numeric ones numerically, others in ASCII order, a numeric one before a
+     * non-numeric one, and a shorter list first when it is a prefix of the longer.
+     */
+    private fun comparePreRelease(a: String?, b: String?): Int {
+        if (a == null || b == null) {
+            return when {
+                a == b -> 0
+                a == null -> 1 // a release follows its own pre-releases
+                else -> -1
+            }
+        }
+        val ia = a.split('.')
+        val ib = b.split('.')
+        for (i in 0 until minOf(ia.size, ib.size)) {
+            val x = ia[i]
+            val y = ib[i]
+            val xNumeric = x.isNotEmpty() && x.all { it in '0'..'9' }
+            val yNumeric = y.isNotEmpty() && y.all { it in '0'..'9' }
+            val cmp = when {
+                // By length first, then by digits: no overflow however long the number is.
+                xNumeric && yNumeric -> x.trimStart('0').length.compareTo(y.trimStart('0').length)
+                    .takeIf { it != 0 } ?: x.trimStart('0').compareTo(y.trimStart('0'))
+                xNumeric -> -1
+                yNumeric -> 1
+                else -> x.compareTo(y)
+            }
+            if (cmp != 0) return cmp
+        }
+        return ia.size.compareTo(ib.size)
     }
 
     /**
@@ -221,17 +269,21 @@ object UpdateChecker {
             val body = run {
                 val http = if (engine != null) HttpClient(engine) { configure() } else HttpClient(OkHttp) { configure() }
                 http.use { client ->
-                    val response = client.get(LATEST_RELEASE_URL) {
+                    // execute { }, not get(): get() buffers the ENTIRE body before returning, so the
+                    // cap would only ever see bytes that had already been read. Same as the download.
+                    client.prepareGet(LATEST_RELEASE_URL) {
                         header(HttpHeaders.Accept, "application/vnd.github+json")
                         header("X-GitHub-Api-Version", "2022-11-28")
                         // GitHub requires a User-Agent; identify the server without leaking anything.
                         header(HttpHeaders.UserAgent, "$SERVER_NAME/$currentVersion")
-                    }
-                    val declaredLength = response.contentLength()
-                    when {
-                        response.status.value !in 200..299 -> null
-                        declaredLength != null && declaredLength > MAX_BODY_BYTES -> null
-                        else -> response.bodyAsText()
+                    }.execute { response ->
+                        val declaredLength = response.contentLength()
+                        when {
+                            response.status.value !in 200..299 -> null
+                            declaredLength != null && declaredLength > MAX_BODY_BYTES -> null
+                            // GitHub's API answers in UTF-8; a malformed byte becomes U+FFFD, as with bodyAsText.
+                            else -> readCapped(response.bodyAsChannel(), MAX_BODY_BYTES)?.decodeToString()
+                        }
                     }
                 }
             }
@@ -243,6 +295,26 @@ object UpdateChecker {
             if (failure is CancellationException) currentCoroutineContext().ensureActive()
             Result(updateAvailable = false, currentVersion = currentVersion)
         }
+
+    /**
+     * Read [channel] to its end, or return null as soon as more than [maxBytes] have arrived. The
+     * caller's [io.ktor.client.statement.HttpStatement.execute] block then returns and the rest of
+     * the body is never read.
+     */
+    internal suspend fun readCapped(channel: ByteReadChannel, maxBytes: Long): ByteArray? {
+        val out = ByteArrayOutputStream()
+        val buffer = ByteArray(8 * 1024)
+        var total = 0L
+        while (true) {
+            val read = channel.readAvailable(buffer, 0, buffer.size)
+            if (read == -1) break
+            if (read == 0) continue
+            total += read
+            if (total > maxBytes) return null
+            out.write(buffer, 0, read)
+        }
+        return out.toByteArray()
+    }
 
     private fun HttpClientConfig<*>.configure() {
         expectSuccess = false

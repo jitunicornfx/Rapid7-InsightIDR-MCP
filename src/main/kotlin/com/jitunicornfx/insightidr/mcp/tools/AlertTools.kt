@@ -68,6 +68,65 @@ private fun JsonObject.requireObject(key: String): JsonObject =
 private fun JsonObject.requireArray(key: String): JsonArray =
     arrayOrNull(key) ?: throw IllegalArgumentException("Missing required parameter '$key'")
 
+/**
+ * Said after a successful read whose body carries a non-empty top-level `region_failures` array.
+ *
+ * Alert-triage spec 39.10.0 gives that array to the responses of alert search, rrns, patch,
+ * investigate and generateReport, of the field endpoints, and of the actions with their result and
+ * tasks, and says "The presence of items in this field indicates partial failure". The array itself
+ * already reaches the model inside the envelope; what was missing is the server saying, in its own
+ * voice, that an answer carrying it is not a complete one. Observed only on GET /actions (2026-09-18:
+ * HTTP 200, an EMPTY `actions` list, and region_failures), where it read as "there are no actions".
+ * Whether the other endpoints really return it is from the spec alone (unverified).
+ */
+internal const val REGION_FAILURES_NOTE =
+    "The response's region_failures array is not empty. The API documents that as a partial failure: " +
+        "one or more regions did not answer, so this result is incomplete, and an empty or short list " +
+        "here does not mean that nothing matched. Retry before drawing conclusions from it."
+
+/**
+ * [REGION_FAILURES_NOTE] for the two tools that CHANGE the alerts a search matches (patch_alerts,
+ * investigate_alerts). Their 202 carries the field per the spec; that it does so live is unverified.
+ */
+internal const val REGION_FAILURES_CHANGE_NOTE =
+    "The response's region_failures array is not empty. The API documents that as a partial failure: " +
+        "one or more regions failed, so alerts held there may not have been changed. Do not report the " +
+        "change as applied to every matching alert; check the action with get_alert_action_result and " +
+        "get_alert_action_tasks, and search again to see what is left."
+
+// `"region_failures"` followed by a non-empty array, anywhere in the text. See hasRegionFailures.
+private val NON_EMPTY_REGION_FAILURES = Regex(""""region_failures"\s*+:\s*+\[\s*+[^\]\s]""")
+
+/**
+ * Whether [body] reports a partial failure: a non-empty `region_failures` array at its top level.
+ *
+ * A search body can be megabytes, and the budget ladder parses it once already, so it is parsed a
+ * second time here only when the raw text holds `"region_failures"` followed by an array that is not
+ * empty - a linear scan (possessive quantifiers, nothing to backtrack). The parse then settles that
+ * the array is the top-level one and not an alert's own field of the same name. A body that is not
+ * JSON, or too deep to parse, is said to carry none: this note is advice, and its absence is how
+ * every response read before it existed.
+ */
+internal fun hasRegionFailures(body: String): Boolean {
+    if (!NON_EMPTY_REGION_FAILURES.containsMatchIn(body)) return false
+    val json = try {
+        JsonCodec.compact.parseToJsonElement(body) as? JsonObject
+    } catch (_: StackOverflowError) {
+        null
+    } catch (_: Exception) {
+        null
+    }
+    return (json?.get("region_failures") as? JsonArray)?.isNotEmpty() == true
+}
+
+/** This response with [note] added after the envelope when it is a success that reports region failures. */
+private fun Rapid7Client.ApiResponse.withRegionFailureNote(note: String = REGION_FAILURES_NOTE): Rapid7Client.ApiResponse =
+    if (ok && hasRegionFailures(body)) {
+        copy(serverNote = listOfNotNull(serverNote, note).joinToString(" "))
+    } else {
+        this
+    }
+
 /** Registers the InsightIDR SIEM Alerts API tools (search, retrieval, triage updates, reports). */
 fun Server.registerAlertTools(client: Rapid7Client) {
 
@@ -95,7 +154,7 @@ fun Server.registerAlertTools(client: Rapid7Client) {
             "$AT/alerts/ops/search",
             query = pagingQuery(args) + query("rrns_only" to args.booleanOrNull("rrns_only")),
             jsonBody = body,
-        ).toToolResult()
+        ).withRegionFailureNote().toToolResult()
     }
 
     apiTool(
@@ -129,7 +188,7 @@ fun Server.registerAlertTools(client: Rapid7Client) {
             "$AT/alerts/ops/rrns",
             query = query("strict" to args.booleanOrNull("strict")),
             jsonBody = body,
-        ).toToolResult()
+        ).withRegionFailureNote().toToolResult()
     }
 
     apiTool(
@@ -150,7 +209,14 @@ fun Server.registerAlertTools(client: Rapid7Client) {
 
     apiTool(
         name = "patch_alerts",
-        description = "Asynchronously update multiple SIEM alerts matching a search. Returns an action RRN to track progress.",
+        description = "Asynchronously update multiple SIEM alerts matching a search. Returns an action RRN to " +
+            "track progress. Changes EVERY alert the search matches, with no cap on how many: run " +
+            "search_alerts with the same search (rrns_only=true) first to see what it will change.",
+        // Overwrites status, disposition, priority, assignee or investigation link on an unbounded set
+        // in one call - the alert-side twin of bulk_close_investigations, which has at least an optional
+        // cap where this has none. So a client that confirms destructive tools should get the chance to
+        // confirm it. patch_alert, one alert and reversible, stays non-destructive.
+        destructive = true,
         inputSchema = toolSchema("search", "patch") {
             objectParam("search", SEARCH_DESC)
             objectParam("patch", PATCH_DESC)
@@ -160,7 +226,9 @@ fun Server.registerAlertTools(client: Rapid7Client) {
             put("search", args.requireObject("search"))
             put("patch", args.requireObject("patch"))
         }
-        client.request(HttpMethod.Patch, "$AT/alerts", jsonBody = body).toToolResult()
+        client.request(HttpMethod.Patch, "$AT/alerts", jsonBody = body)
+            .withRegionFailureNote(REGION_FAILURES_CHANGE_NOTE)
+            .toToolResult()
     }
 
     apiTool(
@@ -261,7 +329,7 @@ fun Server.registerAlertTools(client: Rapid7Client) {
             HttpMethod.Get,
             "$AT/alerts/fields/${seg(fieldId)}/values",
             query = pagingQuery(args) + query(SEARCH_OPTIONS_QUERY to args.stringOrNull(SEARCH_TEXT_ARG)),
-        ).toToolResult()
+        ).withRegionFailureNote().toToolResult()
     }
 
     apiTool(
@@ -283,12 +351,16 @@ fun Server.registerAlertTools(client: Rapid7Client) {
                 "path_depth" to args.intOrNull("path_depth"),
                 SEARCH_OPTIONS_QUERY to args.stringOrNull(SEARCH_TEXT_ARG),
             ),
-        ).toToolResult()
+        ).withRegionFailureNote().toToolResult()
     }
 
     apiTool(
         name = "investigate_alerts",
         description = "Create a new investigation from the SIEM alerts matching a search. Alerts are attached asynchronously.",
+        // Not destructive: what it makes is a NEW investigation. Whether an alert that already belongs
+        // to an investigation is moved out of it is not documented by the spec and has not been
+        // measured (unverified); if it is, this tool overwrites links the way patch_alerts does and
+        // should be annotated as patch_alerts is.
         inputSchema = toolSchema("organization_id", "title", "disposition", "status", "search") {
             stringParam("organization_id", "The organization that the investigation belongs to.")
             stringParam("title", "The title of the investigation.")
@@ -323,7 +395,9 @@ fun Server.registerAlertTools(client: Rapid7Client) {
             putOpt("tags", args.arrayOrNull("tags"))
             putOpt("comment", args.stringOrNull("comment"))
         }
-        client.request(HttpMethod.Post, "$AT/alerts/ops/investigate", jsonBody = body).toToolResult()
+        client.request(HttpMethod.Post, "$AT/alerts/ops/investigate", jsonBody = body)
+            .withRegionFailureNote(REGION_FAILURES_CHANGE_NOTE)
+            .toToolResult()
     }
 
     apiTool(
@@ -339,7 +413,9 @@ fun Server.registerAlertTools(client: Rapid7Client) {
             put("search", args.requireObject("search"))
             putOpt("aggregates", args.arrayOrNull("aggregates"))
         }
-        client.request(HttpMethod.Post, "$AT/alerts/ops/generateReport", jsonBody = body).toToolResult()
+        client.request(HttpMethod.Post, "$AT/alerts/ops/generateReport", jsonBody = body)
+            .withRegionFailureNote()
+            .toToolResult()
     }
 }
 
@@ -374,7 +450,7 @@ fun Server.registerAlertActionTools(client: Rapid7Client) {
                 "status" to args.stringListOrNull("statuses"),
                 "has_failed_tasks" to args.booleanOrNull("has_failed_tasks"),
             ),
-        ).toToolResult()
+        ).withRegionFailureNote().toToolResult()
     }
 
     apiTool(
@@ -386,7 +462,7 @@ fun Server.registerAlertActionTools(client: Rapid7Client) {
         },
     ) { args ->
         val actionRrn = args.requireString("action_rrn")
-        client.request(HttpMethod.Get, "$AT/actions/${seg(actionRrn)}/result").toToolResult()
+        client.request(HttpMethod.Get, "$AT/actions/${seg(actionRrn)}/result").withRegionFailureNote().toToolResult()
     }
 
     apiTool(
@@ -404,7 +480,7 @@ fun Server.registerAlertActionTools(client: Rapid7Client) {
             HttpMethod.Get,
             "$AT/actions/${seg(actionRrn)}/tasks",
             query = pagingQuery(args) + query("status" to args.stringListOrNull("statuses")),
-        ).toToolResult()
+        ).withRegionFailureNote().toToolResult()
     }
 }
 
@@ -432,13 +508,28 @@ internal const val PROCESS_TREE_NOT_GENERATED_NOTE =
         "the tenant keeps what it generates). If that is 404 too, the alert does not exist, has no process " +
         "data to build a tree from, or this API key cannot see it."
 
-/** Registers the SIEM Alerts "Process Tree" tools. */
+/**
+ * Registers the SIEM Alerts "Process Tree" tools.
+ *
+ * Neither is annotated read-only, although a call without force_refresh only reads. An annotation is
+ * per tool, not per call, and with force_refresh=true both generate trees that the tenant then keeps
+ * (measured 2026-11-06, see [PROCESS_TREE_NOT_GENERATED_NOTE]) in what the spec calls an expensive
+ * operation - and the 404 note itself sends the model to make that call. readOnlyHint=true promises
+ * the tool does not modify its environment, and clients auto-approve on it, so a loop of
+ * regenerations would run unconfirmed. They are additive, not destructive: what is written is a
+ * derived cache of process data the tenant already holds. The cost of this choice is a confirmation
+ * on plain reads in a client that confirms every tool that is not read-only. Splitting force_refresh
+ * into a tool of its own would avoid it, at the price of a changed tool inventory (kept for later).
+ */
 fun Server.registerAlertProcessTreeTools(client: Rapid7Client) {
 
     apiTool(
         name = "get_alert_process_tree",
-        description = "Retrieve a single process tree for a SIEM alert.",
-        readOnly = true,
+        description = "Retrieve a single process tree for a SIEM alert. force_refresh=true regenerates it on " +
+            "the tenant, which keeps the result.",
+        // Not read-only: see registerAlertProcessTreeTools.
+        readOnly = false,
+        destructive = false,
         inputSchema = toolSchema("alert_rrn", "process_tree_rrn") {
             stringParam("alert_rrn", ALERT_RRN_DESC)
             stringParam(
@@ -467,7 +558,9 @@ fun Server.registerAlertProcessTreeTools(client: Rapid7Client) {
         description = "Retrieve all process trees for a SIEM alert. Without force_refresh the API returns only " +
             "trees it has already generated, and answers 404 when there are none, which is common; " +
             "force_refresh=true generates them, and the tenant keeps what it generates.",
-        readOnly = true,
+        // Not read-only: see registerAlertProcessTreeTools.
+        readOnly = false,
+        destructive = false,
         inputSchema = toolSchema("alert_rrn") {
             stringParam("alert_rrn", ALERT_RRN_DESC)
             booleanParam(

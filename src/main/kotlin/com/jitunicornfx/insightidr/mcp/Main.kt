@@ -10,6 +10,7 @@ import com.github.ajalt.clikt.parameters.options.help
 import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parameters.options.switch
 import com.github.ajalt.clikt.parameters.types.int
+import com.github.ajalt.clikt.parameters.types.restrictTo
 import io.ktor.server.cio.*
 import io.ktor.server.engine.*
 import io.ktor.server.routing.routing
@@ -76,6 +77,11 @@ internal val HTTP_SESSION_IDLE_TIMEOUT: Duration = 8.hours
  * (one per run of a script, say) keeps each for [HTTP_SESSION_IDLE_TIMEOUT], and a small cap would
  * then refuse every client, interactive ones included, until the oldest expired. At 10,000 that
  * takes a new abandoned session more often than every 2.88 seconds, for eight hours on end.
+ *
+ * The legacy HTTP+SSE streams, on both of their paths together, are capped at the same number in a
+ * budget of their own (see [legacySseTransport]); the SDK's count of Streamable HTTP sessions is
+ * internal to it, so the two cannot share one. A legacy session ends with its connection, so that cap
+ * is only ever reached by that many sockets held open at once.
  */
 internal const val HTTP_MAX_SESSIONS = 10_000
 
@@ -85,6 +91,13 @@ internal const val HTTP_MAX_SESSIONS = 10_000
  */
 @Volatile
 private var inUseMarker: AutoCloseable? = null
+
+/**
+ * This process's one shutdown hook; see [ShutdownSequence]. Every shutdown step - stopping the HTTP
+ * engine, closing the client, applying a staged update - is a step of it, so they run in order
+ * rather than as concurrent JVM hooks.
+ */
+private val shutdownSequence = ShutdownSequence()
 
 /** Guards [autoInstall] so a release is downloaded and installed at most once per process. */
 private val installAttempted = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -131,13 +144,15 @@ class Rapid7InsightIdrCommand internal constructor(
         |
         |${Config.ENV_SPOOL_DIR} (optional): directory for results spooled by logsearch_spool_query_to_file, default ~/.rapid7-insightidr-mcp/spool.
         |
-        |${Config.ENV_SPOOL_RETENTION_HOURS} (optional): hours before a spooled result is swept at startup, default ${Config.DEFAULT_SPOOL_RETENTION_HOURS}. 0 never sweeps.
+        |${Config.ENV_SPOOL_RETENTION_HOURS} (optional): hours before a spooled result is deleted (swept at startup and every hour while running), default ${Config.DEFAULT_SPOOL_RETENTION_HOURS}. 0 never sweeps.
         |
         |${Config.ENV_UPLOAD_DIR} (optional): the one directory upload_attachment may read files from. Unset, that tool is disabled.
         |
         |${Config.ENV_HTTP_TOKEN}: bearer token every --http request must present (at least ${Config.MIN_HTTP_TOKEN_CHARS} characters). REQUIRED when --host is not a loopback address; the server refuses to start without it.
         |
         |${Config.ENV_HTTP_ALLOWED_ORIGINS} (optional): comma-separated browser origins allowed to call --http. Default: none.
+        |
+        |${Config.ENV_HTTP_TRUSTED_PROXIES} (optional): comma-separated IP addresses of reverse proxies whose X-Forwarded-For identifies the client for the failed-token lockout. Default: none. Setting it requires ${Config.ENV_HTTP_TOKEN}.
         """.trimMargin()
 
     private val transport: Transport by option()
@@ -149,8 +164,13 @@ class Rapid7InsightIdrCommand internal constructor(
         .default(DEFAULT_HTTP_HOST)
         .help("IP address to listen on in HTTP mode. Defaults to $DEFAULT_HTTP_HOST.")
 
+    // Checked here, as a usage error, rather than by the engine at bind time: by then every startup
+    // step has run (spool audit and sweeps, the in-use marker, the update check), and the failure is
+    // an uncaught IllegalArgumentException ("port out of range") with a stack trace. No 0: an
+    // ephemeral port is of no use to a client that has to be configured with it.
     private val port: Int by option("--port")
         .int()
+        .restrictTo(1..65_535)
         .default(DEFAULT_HTTP_PORT)
         .help("Port to listen on in HTTP mode. Defaults to $DEFAULT_HTTP_PORT.")
 
@@ -201,9 +221,21 @@ internal const val EXIT_REFUSED_UNSAFE = 2
  * investigations and delete data. There is no configuration in which that is what the operator
  * meant, so it is refused rather than warned about. Loopback without a token is still allowed —
  * it is the existing local setup — and warned about, because any local process can then call it.
+ *
+ * Except behind a proxy: [Config.httpTrustedProxies] says the server is fronted by one, and through a
+ * proxy a loopback bind is reachable from wherever the proxy is. So a trusted proxy without a token
+ * is refused too, whatever the bind. A proxy nobody listed cannot be seen from here; the request
+ * guard refuses relayed requests when there is no token, as far as their headers show them.
  */
 internal fun unauthenticatedExposure(transport: Transport, host: String, config: Config): String? {
-    if (transport != Transport.HTTP || config.httpAuthToken != null || isLoopback(host)) return null
+    if (transport != Transport.HTTP || config.httpAuthToken != null) return null
+    if (config.httpTrustedProxies.isNotEmpty()) {
+        return "Refusing to serve through the proxies in ${Config.ENV_HTTP_TRUSTED_PROXIES} without authentication. " +
+            "A proxy makes this server reachable from wherever the proxy is. Set ${Config.ENV_HTTP_TOKEN} to a " +
+            "secret of at least ${Config.MIN_HTTP_TOKEN_CHARS} characters (clients send it as " +
+            "'Authorization: Bearer <token>')."
+    }
+    if (isLoopback(host)) return null
     return "Refusing to listen on '$host' without authentication. This server holds your InsightIDR API key, " +
         "and --host $host makes it reachable from the network. Set ${Config.ENV_HTTP_TOKEN} to a secret of at " +
         "least ${Config.MIN_HTTP_TOKEN_CHARS} characters (clients send it as 'Authorization: Bearer <token>'), " +
@@ -229,7 +261,9 @@ private fun runServer(transport: Transport, host: String, port: Int, config: Con
     ServerFacts.install(ServerFacts.from(config, httpBindHost = host.takeIf { transport == Transport.HTTP }))
 
     val client = Rapid7Client(config)
-    Runtime.getRuntime().addShutdownHook(Thread { bestEffort { client.close() } })
+    // The first stop registered, so the last to run: after the transport's own stop steps.
+    shutdownSequence.onStop { client.close() }
+    shutdownSequence.install()
 
     // Reap abandoned staged downloads (orphaned .new files) from earlier runs killed mid-update, so
     // they don't pile up beside the JAR. The 0-byte install lock is deliberately not swept.
@@ -242,10 +276,11 @@ private fun runServer(transport: Transport, host: String, port: Int, config: Con
             UpdateInstaller.sweepStaleSidecars(it)
         }
 
-    // Likewise for spooled Log Search results, which are far larger. Retention 0 keeps them forever,
-    // for an analyst who needs the files preserved as evidence.
+    // Likewise for spooled Log Search results, which are far larger: now, and every hour after, since
+    // an --http server may not be restarted for weeks. Retention 0 keeps them forever, for an analyst
+    // who needs the files preserved as evidence.
     if (config.spoolRetentionHours > 0) {
-        SpoolStore.active.sweepStale(config.spoolRetentionHours * 3_600_000L)
+        val _ = SpoolStore.active.startRetention(config.spoolRetentionHours * 3_600_000L)
     }
 
     when (transport) {
@@ -305,9 +340,10 @@ private fun CoroutineScope.notifyWhenInitialized(
 /**
  * Download and install [result]'s release, unless automatic installation is switched off.
  *
- * Returns null when nothing was attempted. A [UpdateInstaller.Outcome.Staged] result registers a
- * shutdown hook that finishes the swap as the JVM exits — on Windows the running JAR cannot be
- * renamed or moved over, and rewriting its bytes is only safe once class loading has settled.
+ * Returns null when nothing was attempted. A [UpdateInstaller.Outcome.Staged] result becomes the
+ * last step of [shutdownSequence], which finishes the swap as the JVM exits — on Windows the running
+ * JAR cannot be renamed or moved over, and rewriting its bytes breaks any class loaded from it
+ * afterwards, so it runs only once the engine, the transport's teardown and the client are done.
  */
 private suspend fun autoInstall(config: Config, result: UpdateChecker.Result): UpdateInstaller.Outcome? {
     // At most one installation per process: in HTTP mode every connecting session runs this path,
@@ -341,28 +377,28 @@ private suspend fun autoInstall(config: Config, result: UpdateChecker.Result): U
                     )
                     UpdateStatus.markStagedLost()
                 }
-                // Registering a hook throws once shutdown has already begun — which is reachable
-                // here, since a stdio client can close stdin while the download is still running.
-                runCatching {
-                    Runtime.getRuntime().addShutdownHook(
-                        Thread {
-                            // First: on Windows the keep-alive holds the staged file open, which
-                            // would block the swap's own delete of it.
-                            bestEffort { keepAlive.close() }
-                            // Our own marker has to go before anyone can have sole use of the JAR.
-                            bestEffort { inUseMarker?.close() }
-                            val applied = runCatching {
-                                UpdateInstaller.installStagedAtShutdown(staged, target, outcome.sha256, outcome.replacesSha256)
-                            }.getOrDefault(false)
-                            if (!applied) {
-                                System.err.println("[insightidr-mcp] ${outcome.version} was not applied during shutdown.")
-                            }
-                        },
-                    )
+                // Refused once shutdown has already begun — which is reachable here, since a stdio
+                // client can close stdin while the download is still running.
+                val wired = shutdownSequence.onLast {
+                    // First: on Windows the keep-alive holds the staged file open, which would block
+                    // the swap's own delete of it.
+                    bestEffort { keepAlive.close() }
+                    // Our own marker has to go before anyone can have sole use of the JAR.
+                    bestEffort { inUseMarker?.close() }
+                    val applied = runCatching {
+                        UpdateInstaller.installStagedAtShutdown(
+                            staged, target, outcome.sha256, outcome.replacesSha256, expectedVersion = outcome.version,
+                        )
+                    }.getOrDefault(false)
+                    if (!applied) {
+                        System.err.println("[insightidr-mcp] ${outcome.version} was not applied during shutdown.")
+                    }
+                }
+                if (wired) {
                     // Only now is the swap actually wired up; before this the staged file would
                     // never be applied, and the reported status must not claim otherwise.
                     UpdateStatus.markStagedAppliesOnExit()
-                }.onFailure {
+                } else {
                     bestEffort { keepAlive.close() }
                     System.err.println(
                         "[insightidr-mcp] Shutting down already; ${outcome.version} remains staged at " +
@@ -397,6 +433,9 @@ private fun runStdio(client: Rapid7Client, config: Config, protocolOut: PrintStr
     // instead of blocking on done.join() forever.
     val done = Job()
     transport.onClose { done.complete() }
+    // A signal (rather than EOF) leaves this thread in done.join(); release it so the teardown below
+    // runs, and is finished, before a staged update rewrites the JAR (see ShutdownSequence).
+    shutdownSequence.onStop { done.complete() }
     try {
         val session = server.createSession(transport)
         checkScope.notifyWhenInitialized(server, session, updateCheck, config)
@@ -405,12 +444,15 @@ private fun runStdio(client: Rapid7Client, config: Config, protocolOut: PrintStr
         updateCheck?.cancel()
         checkScope.cancel()
         client.close()
+        shutdownSequence.teardownFinished()
     }
 }
 
 /** Everything [runHttp] needs to start and later tear down; returned unstarted so tests can drive it. */
 internal class HttpRuntime(
     val engine: EmbeddedServer<*, *>,
+    /** The address actually bound: `--host` after [bindAddressFor]. */
+    val bindHost: String,
     /** The grace period this runtime actually uses; see [HTTP_NOTIFY_GRACE_MILLIS]. */
     val notifyGraceMillis: Long,
     private val checkScope: CoroutineScope,
@@ -432,6 +474,7 @@ internal fun buildHttpRuntime(
     port: Int,
     notifyGraceMillis: Long = HTTP_NOTIFY_GRACE_MILLIS,
     sessionIdleTimeout: Duration = HTTP_SESSION_IDLE_TIMEOUT,
+    /** Caps Streamable HTTP sessions, and separately the legacy SSE streams; see [HTTP_MAX_SESSIONS]. */
     maxSessions: Int = HTTP_MAX_SESSIONS,
     /** Starts the one update check for the process. A parameter so tests need not call GitHub. */
     startCheck: CoroutineScope.(Config) -> Deferred<UpdateChecker.Result>? = { startUpdateCheck(it) },
@@ -439,9 +482,11 @@ internal fun buildHttpRuntime(
     // The command already refuses this. Checked again here because this is what actually opens the
     // port, and a second caller must not be able to skip the rule by not going through the command.
     require(unauthenticatedExposure(Transport.HTTP, host, config) == null) {
-        "Refusing to serve HTTP on a non-loopback address without ${Config.ENV_HTTP_TOKEN}."
+        "Refusing to serve HTTP without ${Config.ENV_HTTP_TOKEN} on a non-loopback address or behind a trusted proxy."
     }
-    System.err.println("[insightidr-mcp] Starting over HTTP on $host:$port — region=${config.region.code}, baseUrl=${config.baseUrl}")
+    // What was approved above is what gets bound: see bindAddressFor.
+    val bindHost = bindAddressFor(host)
+    System.err.println("[insightidr-mcp] Starting over HTTP on $bindHost:$port — region=${config.region.code}, baseUrl=${config.baseUrl}")
     System.err.println(
         "[insightidr-mcp] Streamable HTTP at $STREAMABLE_HTTP_PATH; legacy HTTP+SSE at $LEGACY_SSE_PATH " +
             "(and, deprecated, at $DEPRECATED_ROOT_SSE_PATH).",
@@ -449,21 +494,25 @@ internal fun buildHttpRuntime(
     if (config.httpAuthToken == null) {
         System.err.println(
             "[insightidr-mcp] WARNING: no ${Config.ENV_HTTP_TOKEN} is set, so ANY local process — and any web " +
-                "page that gets past the Host/Origin checks — can call this server on $host:$port. Set a token.",
+                "page that gets past the Host/Origin checks — can call this server on $bindHost:$port. Set a token. " +
+                "Requests relayed by a reverse proxy are refused until you do.",
         )
     }
     // One check for the process, shared by every connecting session (a server is built per
     // connection); a supervisor scope keeps a failed check from cancelling anything else.
     val checkScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val updateCheck = checkScope.startCheck(config)
-    val engine = embeddedServer(CIO, host = host, port = port) {
+    // One budget for both legacy paths: see legacySseTransport.
+    val legacySessions = java.util.concurrent.Semaphore(maxSessions)
+    val engine = embeddedServer(CIO, host = bindHost, port = port) {
         // FIRST, ahead of routing: nothing below may run for a request the guard would refuse.
         installTransportSecurity(
             HttpSecurity(
-                bindHost = host,
+                bindHost = bindHost,
                 bindPort = port,
                 token = config.httpAuthToken,
                 allowedOrigins = config.httpAllowedOrigins,
+                trustedProxies = config.httpTrustedProxies,
             ),
         )
         val newServer: () -> Server = {
@@ -500,18 +549,26 @@ internal fun buildHttpRuntime(
             maxSessions = maxSessions,
         ) { newServer() }
         routing {
-            legacySseTransport(LEGACY_SSE_PATH, newServer = newServer)
-            legacySseTransport(DEPRECATED_ROOT_SSE_PATH, newServer = newServer)
+            legacySseTransport(LEGACY_SSE_PATH, sessionLimit = legacySessions, newServer = newServer)
+            legacySseTransport(DEPRECATED_ROOT_SSE_PATH, sessionLimit = legacySessions, newServer = newServer)
         }
     }
-    return HttpRuntime(engine, notifyGraceMillis, checkScope, updateCheck, client)
+    return HttpRuntime(engine, bindHost, notifyGraceMillis, checkScope, updateCheck, client)
 }
 
 private fun runHttp(client: Rapid7Client, config: Config, host: String, port: Int) {
+    // Ktor's own hook would stop the engine concurrently with a staged update's rewrite of the JAR;
+    // the engine stop is a step of shutdownSequence instead, run first. Set before start(), which is
+    // where Ktor reads it.
+    System.setProperty(ShutdownSequence.KTOR_SHUTDOWN_HOOK_PROPERTY, "false")
     val runtime = buildHttpRuntime(client, config, host, port)
+    // Ktor's defaults for the grace period and timeout, as its own hook used. Returning releases
+    // start(wait = true) below, whose finally is the teardown the sequence then waits for.
+    shutdownSequence.onStop { runtime.engine.stop() }
     try {
         runtime.engine.start(wait = true)
     } finally {
         runtime.shutdown()
+        shutdownSequence.teardownFinished()
     }
 }

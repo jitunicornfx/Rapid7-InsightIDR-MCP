@@ -5,6 +5,7 @@ import com.jitunicornfx.insightidr.mcp.Rapid7Client.ApiBase
 import com.jitunicornfx.insightidr.mcp.Rapid7Client.ApiResponse
 import io.ktor.http.HttpMethod
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
@@ -16,6 +17,9 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.time.LocalDate
 import java.time.format.DateTimeParseException
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 
 /**
  * Shared helpers for the Log Search API tools.
@@ -132,20 +136,51 @@ private fun linkWithRel(body: String, rel: String): String? = try {
  * `Self` continuation link is present. On timeout the last (in-progress) response is returned;
  * its body still contains the query `id`/`links` so the caller can resume via the poll tool.
  * A query tool says so with [notingUnfinishedQuery].
+ *
+ * [maxWaitMillis] is measured from this call, on a monotonic clock; see the overload taking a
+ * deadline for what counts against it.
  */
 internal suspend fun Rapid7Client.awaitQueryCompletion(
     initial: ApiResponse,
     waitForCompletion: Boolean,
     maxWaitMillis: Long,
+): ApiResponse = awaitQueryCompletion(initial, waitForCompletion, pollDeadline(maxWaitMillis))
+
+/** [maxWaitMillis] from now, on the monotonic clock [awaitQueryCompletion] reads. */
+internal fun pollDeadline(maxWaitMillis: Long): TimeSource.Monotonic.ValueTimeMark =
+    TimeSource.Monotonic.markNow() + maxWaitMillis.coerceAtLeast(0).milliseconds
+
+/**
+ * [awaitQueryCompletion], polling until [deadline] at the latest.
+ *
+ * The budget is WALL-CLOCK time, request latency included. Through 0.4.6 it counted only the sleeps
+ * between polls, [LS_POLL_INTERVAL_MS] a turn, so a 25 s poll_timeout_ms was 50 polls however long
+ * each took: at 250 ms a round trip, 37 s. The spool's 45 s budget, chosen to stay below a client's
+ * ~60 s tool timeout so that a summary always comes back, could pass it on its first page, before a
+ * single event was written. (Found by review 2026-12; the round-trip time is an example, not a
+ * measurement of the live API.)
+ *
+ * Now each sleep is cut to what is left, and each poll request may take what is left or one
+ * [LS_POLL_INTERVAL_MS], whichever is longer: so the call returns at most one interval after
+ * [deadline], and a poll that would have been the last under the old count is still made. A poll
+ * that does not answer in that time is abandoned, and the response before it, which still carries
+ * its rel="Self" link, is handed back: polling that link again is how the query is resumed, and
+ * abandoning one poll of it does not end the query.
+ */
+internal suspend fun Rapid7Client.awaitQueryCompletion(
+    initial: ApiResponse,
+    waitForCompletion: Boolean,
+    deadline: TimeMark,
 ): ApiResponse {
     if (!waitForCompletion) return initial
     var current = initial
-    var waited = 0L
-    while ((current.status == 202 || current.status == 200) && waited < maxWaitMillis) {
+    while (current.status == 202 || current.status == 200) {
         val next = continuationLink(current.body) ?: return current
-        delay(LS_POLL_INTERVAL_MS)
-        waited += LS_POLL_INTERVAL_MS
-        current = requestAbsolute(next)
+        val left = -deadline.elapsedNow()
+        if (!left.isPositive()) break
+        delay(minOf(LS_POLL_INTERVAL_MS.milliseconds, left))
+        val allowed = maxOf(-deadline.elapsedNow(), LS_POLL_INTERVAL_MS.milliseconds)
+        current = withTimeoutOrNull(allowed) { requestAbsolute(next) } ?: break
     }
     return current
 }
@@ -235,6 +270,11 @@ internal const val STATISTIC_LABELS_NOTE =
  * pagination for them is unchanged. All Log Search submit tools route through here (base is always
  * [ApiBase.LOG_SEARCH]).
  *
+ * Nothing is polled for an export ([exporting]): see [notingUnfinishedQuery].
+ *
+ * Polling stops [timeout] after the submit has been answered, or at [deadline] when one is given:
+ * the spool passes the end of its whole run, so that the submit's own latency counts against it.
+ *
  * Pagination parameters are the ONLY thing the retry removes. They shape how a result is delivered;
  * taking them off cannot change the answer. `label`/`labels` select which events are counted, so
  * they are left alone even though the spec restricts them to non-statistical queries — if the retry
@@ -247,6 +287,8 @@ internal suspend fun Rapid7Client.submitLogSearchQuery(
     jsonBody: JsonElement? = null,
     wait: Boolean,
     timeout: Long,
+    deadline: TimeMark? = null,
+    exporting: Boolean = false,
 ): ApiResponse {
     var response = request(method, path, query = query, jsonBody = jsonBody, base = ApiBase.LOG_SEARCH)
     if (response.isStatisticPaginationRejection()) {
@@ -258,7 +300,12 @@ internal suspend fun Rapid7Client.submitLogSearchQuery(
             return response.copy(serverNote = STATISTIC_LABELS_NOTE)
         }
     }
-    return awaitQueryCompletion(response, wait, timeout)
+    // An export's 202 is not a running query, and its rel="Self" link is the export job's: read with
+    // the export tools, not polled here. Through 0.4.6 the default wait_for_completion=true followed it
+    // every LS_POLL_INTERVAL_MS until poll_timeout_ms ran out, and handed back whatever the job's body
+    // said in place of the 202 that names the job. Whether that body keeps a Self link while the job
+    // runs is unverified, so how many requests that was is not known; none is the right number.
+    return awaitQueryCompletion(response, wait && !exporting, deadline ?: pollDeadline(timeout))
 }
 
 /** Read the polling controls shared by all query tools. */

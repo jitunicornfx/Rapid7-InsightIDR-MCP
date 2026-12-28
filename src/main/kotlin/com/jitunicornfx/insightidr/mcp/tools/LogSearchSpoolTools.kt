@@ -6,10 +6,12 @@ import io.ktor.http.HttpMethod
 import io.modelcontextprotocol.kotlin.sdk.server.Server
 import java.io.IOException
 import java.io.Writer
+import java.nio.channels.Channels
 import java.nio.charset.StandardCharsets
-import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.StandardOpenOption
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeSource
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -33,6 +35,11 @@ internal const val SPOOL_MAX_BYTES_CEILING = 4L * 1024 * 1024 * 1024
  * Wall-clock budget, deliberately BELOW a typical MCP client's ~60s tool timeout: a run that
  * exceeds it returns a partial file plus a resume link, which is far more useful than being
  * cancelled with a file on disk and no summary explaining it.
+ *
+ * Measured on a monotonic clock from before the first request, request latency included, and a run
+ * returns at most about [LS_POLL_INTERVAL_MS] past it: see [awaitQueryCompletion]. Through 0.4.6
+ * only the sleeps between polls counted, so a query still running could hold the first page past
+ * the client's timeout, with nothing written and no summary at all.
  */
 internal const val SPOOL_DEFAULT_BUDGET_MS = 45_000L
 internal const val SPOOL_MAX_BUDGET_MS = 600_000L
@@ -107,9 +114,12 @@ fun Server.registerLogSearchSpoolTools(client: Rapid7Client, spool: SpoolStore =
  * exactly the cases where the summary must not overstate what was saved.
  */
 internal class SpoolIo(
-    val open: (Path) -> Writer = { file ->
-        Files.newBufferedWriter(file, StandardCharsets.UTF_8, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)
-    },
+    /**
+     * The writer for a spool file [SpoolStore.newSpoolFile] has just created. It writes through the
+     * file's own channel and never opens the file again by name: see [SpoolStore.newSpoolFile].
+     * Closing it closes the channel.
+     */
+    val open: (SpoolStore.SpoolFile) -> Writer = { file -> Channels.newWriter(file.channel, StandardCharsets.UTF_8) },
     val freeSpace: (SpoolStore) -> Long? = { it.usableSpace() },
     val writeManifest: (SpoolStore, Path, String) -> Unit = { store, file, json -> store.writePrivate(file, json) },
 )
@@ -174,7 +184,10 @@ integerParam(
             stringParam(
                 "resume_from_next_link",
                 "Resume a run that stopped at a cap: pass the 'next link' from a previous spool summary. " +
-                    "When set, the query and time-window parameters are ignored.",
+                    "When set, the link carries the query, its time window, the logs and the page options, so " +
+                    "query, time_range, from, to, log_keys, labels, kvp_info, most_recent_first and per_page are " +
+                    "ignored (log_keys must still be supplied, but is not used). To change one of them, start a new run " +
+                    "instead.",
             )
         },
     ) { args ->
@@ -215,18 +228,47 @@ integerParam(
             )
         }
 
+        // The wall clock only for the manifest's started_at; how long the run has taken is measured on
+        // the monotonic clock, which a clock change cannot move.
         val started = System.currentTimeMillis()
-        fun elapsed() = System.currentTimeMillis() - started
-        fun remainingPoll() = (budgetMs - elapsed()).coerceIn(0, LS_MAX_POLL_TIMEOUT_MS)
+        val runStart = TimeSource.Monotonic.markNow()
+        val runDeadline = runStart + budgetMs.milliseconds
+        fun elapsed() = runStart.elapsedNow().inWholeMilliseconds
+        // One page is polled for at most LS_MAX_POLL_TIMEOUT_MS, as on the other query tools, and
+        // never past the end of the run.
+        fun pageDeadline() = minOf(runDeadline, pollDeadline(LS_MAX_POLL_TIMEOUT_MS))
+        // What a request may take: what is left of the run, or one poll interval, whichever is longer.
+        // The same allowance awaitQueryCompletion gives a poll, so a run ends at most one interval late.
+        fun requestAllowance() = maxOf(-runDeadline.elapsedNow(), LS_POLL_INTERVAL_MS.milliseconds)
 
         val logKeys = args.arrayOrNull("log_keys")
-        val label = logKeys?.firstOrNull()?.toString()?.trim('"') ?: "query"
+        // A resumed run's events come from the link, not from log_keys, which it ignores: the file is
+        // named for what it is.
+        val label = if (resumeLink != null) "resumed" else logKeys?.firstOrNull()?.toString()?.trim('"') ?: "query"
+        // Where a resumed run's events came from, as the summary and the manifest may print it.
+        val resumedFrom = Resumed.of(client, resumeLink)
 
         // First page. submitLogSearchQuery brings the 101009 statistic retry and the rel="Self"
-        // poll loop with it — the same entry point every other Log Search query tool uses.
-        var response: ApiResponse = if (resumeLink != null) {
-            client.awaitQueryCompletion(client.requestAbsolute(resumeLink), true, remainingPoll())
+        // poll loop with it — the same entry point every other Log Search query tool uses. Polling
+        // ends at the page deadline by itself; the request that starts the page is bounded here, and
+        // one that does not answer in the run's time leaves nothing to report but that.
+        val firstRequest: ApiResponse? = if (resumeLink != null) {
+            withTimeoutOrNull(requestAllowance()) { client.requestAbsolute(resumeLink) }
         } else {
+            null
+        }
+        if (resumeLink != null && firstRequest == null) {
+            return@apiTool errorResult(
+                "The first page did not come back within max_duration_ms (${budgetMs}ms), so nothing was " +
+                    "written. Call this tool again with the same resume_from_next_link, or a larger max_duration_ms.",
+            )
+        }
+        var response: ApiResponse = if (firstRequest != null) {
+            client.awaitQueryCompletion(firstRequest, true, pageDeadline())
+        } else withTimeoutOrNull(requestAllowance() + (2 * LS_POLL_INTERVAL_MS).milliseconds) {
+            // Two intervals over the allowance, so that the poll loop inside, which ends at most one
+            // interval past the deadline with a response it can hand back, ends first. Only a submit
+            // that does not answer at all is cut off here.
             client.submitLogSearchQuery(
                 HttpMethod.Post,
                 "/query/logs",
@@ -241,9 +283,13 @@ integerParam(
                     put("leql", leqlObject(args.stringOrNull("query") ?: "", args))
                 },
                 wait = true,
-                timeout = remainingPoll(),
+                timeout = LS_MAX_POLL_TIMEOUT_MS,
+                deadline = pageDeadline(),
             )
-        }
+        } ?: return@apiTool errorResult(
+            "The query was not answered within max_duration_ms (${budgetMs}ms), so nothing was written. Run " +
+                "it again with a larger max_duration_ms, or a narrower time window.",
+        )
 
         // The first page failed: nothing was written, so hand back the API's own error verbatim.
         if (!response.ok) return@apiTool response.toToolResult()
@@ -310,6 +356,43 @@ integerParam(
         var manifestWritten = false
         try {
             loop@ while (true) {
+                // Cut off by this server before it was read (see Rapid7Client.toApiResponse). Without
+                // this check the prefix fails to parse and is reported as "could not be read as JSON",
+                // which names the wrong cause and hides that, for the memory limit, waiting is the fix.
+                // Checked first, before the rel="Self" check, which would read the same cut-off body.
+                // Before 0.4.7 only the 64 MiB cut-off existed, which an ordinary page never reaches;
+                // the process-wide limit can cut off a page of any size while other large reads run.
+                response.bodyCut?.let { cut ->
+                    pages++
+                    // The link that fetched this page: fetching it again fetches this page again, and
+                    // nothing from it was written, so the combined files would have no gap.
+                    // Offered only if it would be shown: a link the summary withholds cannot be resumed
+                    // from, so the status must not promise one (and must not read as stopped by a cap).
+                    val from = (if (pages == 1) resumeLink else lastFollowedHref)
+                        ?.takeIf { client.safeResumeLink(it) != null }
+                    // Whatever is offered instead of a link, say what a new run means for this file: the
+                    // file exists only once an event was written (SpoolWriter opens it lazily).
+                    val earlier = if (writer.path != null) {
+                        "The events of the earlier pages are in this file, and a new run starts again from the first page"
+                    } else {
+                        "Nothing was written to a file"
+                    }
+                    status = "INCOMPLETE — page $pages was cut off by this server before it was read, so none " +
+                        "of its events were written: " + when (cut) {
+                            Rapid7Client.BodyCut.MEMORY ->
+                                "this server was already holding as much API response data in memory as it " +
+                                    "allows, across all requests in progress. That passes once they finish: " +
+                                    if (from != null) "resume from the link given, a little later" else
+                                        "run this tool again, a little later. $earlier"
+                            Rapid7Client.BodyCut.SIZE ->
+                                "the page was larger than this server reads for one response, and fetching it " +
+                                    "again would be cut off the same way. Start a new run with a smaller per_page " +
+                                    "(resume_from_next_link would ignore it). $earlier"
+                        }
+                    if (cut == Rapid7Client.BodyCut.MEMORY) resumeHref = from
+                    complete = false
+                    break@loop
+                }
                 // Still RUNNING, not finished: the poll budget ran out while the body still carried a
                 // rel="Self" link. Its events are partial and its lack of a Next link means nothing.
                 // Treated as a final page this reads as "no events matched ... COMPLETE" - an
@@ -469,7 +552,18 @@ integerParam(
                 // requestAbsolute refuses a non-Rapid7 href by throwing. Catch it HERE rather than
                 // letting it reach apiTool, which would return an error and lose the file already written.
                 response = try {
-                    client.awaitQueryCompletion(client.requestAbsolute(href), true, remainingPoll())
+                    // Bounded like the first page: a page that does not answer within the run's time
+                    // is reported, with the link to fetch it from, instead of the client's timeout
+                    // cancelling the call with no summary.
+                    val fetched = withTimeoutOrNull(requestAllowance()) { client.requestAbsolute(href) }
+                    if (fetched == null) {
+                        status = "STOPPED at the max_duration_ms budget (${budgetMs}ms) — page ${pages + 1} had " +
+                            "not come back"
+                        complete = false
+                        resumeHref = href
+                        break@loop
+                    }
+                    client.awaitQueryCompletion(fetched, true, pageDeadline())
                 } catch (_: IllegalArgumentException) {
                     // The href itself is never repeated: it is API-provided, and this is our voice.
                     status = "INCOMPLETE — refused to follow a next-page link that is not on a Rapid7 API host"
@@ -518,6 +612,7 @@ integerParam(
                 spool = spool,
                 writer = writer,
                 args = args,
+                resumed = resumedFrom,
                 status = status,
                 complete = complete,
                 pages = pages,
@@ -549,6 +644,9 @@ integerParam(
                 logKeys = logKeys,
                 queryText = args.stringOrNull("query"),
                 window = describeWindow(args),
+                resumed = resumedFrom,
+                ignoredArguments = ignoredOnResume(args),
+                retentionMillis = spool.retentionMillis,
                 samples = samples,
             ),
         )
@@ -587,6 +685,12 @@ private class SpoolWriter(private val store: SpoolStore, private val label: Stri
 
     private var writer: Writer? = null
 
+    /** The channel the file was created through, while it is open: what [sizeOnDisk] asks. */
+    private var channel: java.nio.channels.SeekableByteChannel? = null
+
+    /** The file's size when [finish] closed it. */
+    private var finalSize: Long = 0
+
     /** Write the event that is [body] from [from] until [to], and the line break after it. */
     fun write(body: String, from: Int, to: Int) {
         val target = writer ?: openLazily()
@@ -597,8 +701,16 @@ private class SpoolWriter(private val store: SpoolStore, private val label: Stri
 
     private fun openLazily(): Writer {
         val file = store.newSpoolFile(label)
-        path = file
-        return io.open(file).also { writer = it }
+        path = file.path
+        channel = file.channel
+        val opened = try {
+            io.open(file)
+        } catch (e: IOException) {
+            bestEffort { file.close() }
+            channel = null
+            throw e
+        }
+        return opened.also { writer = it }
     }
 
     fun flush() {
@@ -606,8 +718,12 @@ private class SpoolWriter(private val store: SpoolStore, private val label: Stri
         flushedEvents = events
     }
 
-    /** Exact on-disk size, one syscall per page — cheaper than counting encoded UTF-8 bytes. */
-    fun sizeOnDisk(): Long = path?.let { runCatching { Files.size(it) }.getOrDefault(0L) } ?: 0L
+    /**
+     * Exact on-disk size, one syscall per page — cheaper than counting encoded UTF-8 bytes. Asked of
+     * the file's own channel, not of its name, which by now may be something else's: see
+     * [SpoolStore.newSpoolFile].
+     */
+    fun sizeOnDisk(): Long = channel?.let { runCatching { it.size() }.getOrNull() } ?: finalSize
 
     /**
      * Flush and close, returning what went wrong instead of throwing: this runs in a `finally`, where
@@ -624,11 +740,15 @@ private class SpoolWriter(private val store: SpoolStore, private val label: Stri
         } catch (e: IOException) {
             failure = e
         }
+        finalSize = sizeOnDisk()
         try {
             target.close()
         } catch (e: IOException) {
             if (failure == null) failure = e
         }
+        // Closed with the writer. Not left to the writer alone: one that fails to close may not have.
+        channel?.let { bestEffort { it.close() } }
+        channel = null
         return failure
     }
 }
@@ -928,6 +1048,45 @@ private fun eventTimestamp(event: JsonElement?): Long? = try {
 
 private fun mib(bytes: Long): String = "%.1f MiB".format(bytes.toDouble() / (1024 * 1024))
 
+/**
+ * What the summary says of how long the file is kept. Through 0.4.6 it said "swept automatically after
+ * the configured retention period" whatever the retention was, 0 (never) included, and the sweep ran
+ * only at startup.
+ */
+private fun describeRetention(retentionMillis: Long): String {
+    if (retentionMillis <= 0) {
+        return "this server does not delete it (${Config.ENV_SPOOL_RETENTION_HOURS} is 0, or no sweep is running) " +
+            "— it stays until someone removes it"
+    }
+    val hours = retentionMillis / 3_600_000L
+    val age = if (retentionMillis % 3_600_000L == 0L) "${hours}h" else "${retentionMillis}ms"
+    return "deleted once it is $age old (swept at startup and every hour while this server runs) — copy it " +
+        "elsewhere to keep it"
+}
+
+/**
+ * The link a resumed run started from, as far as it may be printed: [link] when it passes the checks a
+ * resume link does ([safeResumeLink]), else null, and then only the fact that a link was given is told.
+ */
+private class Resumed(val link: String?) {
+    fun describe(): String = link?.let { "from $it" } ?: "from a previous run's next link (not shown: it failed validation)"
+
+    companion object {
+        fun of(client: Rapid7Client, resumeLink: String?): Resumed? = resumeLink?.let { Resumed(client.safeResumeLink(it)) }
+    }
+}
+
+/**
+ * Every argument a resumed run ignores, because the link it runs carries the query, the window, the
+ * logs and the page options itself. The one list both the summary's `ignored:` line and the
+ * manifest's `ignored_arguments` are built from: until 0.4.7 they were two, and disagreed.
+ */
+private val IGNORED_ON_RESUME =
+    listOf("query", "time_range", "from", "to", "log_keys", "labels", "kvp_info", "most_recent_first", "per_page")
+
+/** The arguments a resumed run was given and ignored, by name. The summary prints names only. */
+private fun ignoredOnResume(args: JsonObject): List<String> = IGNORED_ON_RESUME.filter { args[it] != null }
+
 private fun describeWindow(args: JsonObject): String {
     args.stringOrNull("time_range")?.let { return it }
     val from = args.longOrNull("from")
@@ -962,6 +1121,9 @@ private fun spoolSummary(
     logKeys: JsonArray?,
     queryText: String?,
     window: String,
+    resumed: Resumed?,
+    ignoredArguments: List<String>,
+    retentionMillis: Long,
     samples: List<String>,
 ): String = buildString {
     if (path == null) {
@@ -984,17 +1146,26 @@ private fun spoolSummary(
     append("  elapsed:   ${elapsedMs}ms\n")
     append("  status:    $status\n")
     pageLink?.let { append("  page_link: $it\n") }
-    logKeys?.let { keys ->
-        val shown = keys.take(SPOOL_SUMMARY_MAX_KEYS).joinToString(", ") { key ->
-            echoed((key as? JsonPrimitive)?.contentOrNull ?: key.toString(), SPOOL_SUMMARY_KEY_CHARS)
+    if (resumed != null) {
+        // A resumed run ran the link, not the query arguments, which the tool ignores: echoing them as
+        // the query would name one that may never have produced these events.
+        append("  resumed:   ${resumed.describe()}\n")
+        if (ignoredArguments.isNotEmpty()) {
+            append("  ignored:   ${ignoredArguments.joinToString(", ")} (a resumed run takes its query, window, logs and page options from the link)\n")
         }
-        val more = if (keys.size > SPOOL_SUMMARY_MAX_KEYS) " (+${keys.size - SPOOL_SUMMARY_MAX_KEYS} more)" else ""
-        append("  logs:      $shown$more\n")
+    } else {
+        logKeys?.let { keys ->
+            val shown = keys.take(SPOOL_SUMMARY_MAX_KEYS).joinToString(", ") { key ->
+                echoed((key as? JsonPrimitive)?.contentOrNull ?: key.toString(), SPOOL_SUMMARY_KEY_CHARS)
+            }
+            val more = if (keys.size > SPOOL_SUMMARY_MAX_KEYS) " (+${keys.size - SPOOL_SUMMARY_MAX_KEYS} more)" else ""
+            append("  logs:      $shown$more\n")
+        }
+        queryText?.let { append("  query:     ${echoed(it, SPOOL_SUMMARY_QUERY_CHARS)}\n") }
+        append("  window:    ${echoed(window, SPOOL_SUMMARY_WINDOW_CHARS)}\n")
     }
-    queryText?.let { append("  query:     ${echoed(it, SPOOL_SUMMARY_QUERY_CHARS)}\n") }
-    append("  window:    ${echoed(window, SPOOL_SUMMARY_WINDOW_CHARS)}\n")
     if (path != null) {
-        append("  retention: swept automatically after the configured retention period — copy it elsewhere to keep it\n")
+        append("  retention: ${describeRetention(retentionMillis)}\n")
     }
     nextLink?.let {
         append("\nThe run did not finish. Resume it by calling this tool again with:\n")
@@ -1025,6 +1196,7 @@ private fun writeManifest(
     spool: SpoolStore,
     writer: SpoolWriter,
     args: JsonObject,
+    resumed: Resumed?,
     status: String,
     complete: Boolean,
     pages: Int,
@@ -1050,11 +1222,26 @@ private fun writeManifest(
         put("elapsed_ms", elapsedMs)
         putOpt("first_timestamp", firstTimestamp)
         putOpt("last_timestamp", lastTimestamp)
-        putOpt("query", args.stringOrNull("query"))
-        putOpt("time_range", args.stringOrNull("time_range"))
-        putOpt("from", args.longOrNull("from"))
-        putOpt("to", args.longOrNull("to"))
-        putOpt("logs", args.arrayOrNull("log_keys"))
+        // A resumed run's events came from the link it was given, and the query arguments were ignored.
+        // Recorded as the query, they named one that may never have produced this file, and nothing
+        // said where its events came from: a chain of partial files could not be followed from its
+        // manifests. Now a resumed run says what it resumed from, and keeps what it ignored apart.
+        val queryArguments = buildJsonObject {
+            putOpt("query", args.stringOrNull("query"))
+            putOpt("time_range", args.stringOrNull("time_range"))
+            putOpt("from", args.longOrNull("from"))
+            putOpt("to", args.longOrNull("to"))
+            putOpt("logs", args.arrayOrNull("log_keys"))
+        }
+        if (resumed == null) {
+            queryArguments.forEach { (key, value) -> put(key, value) }
+        } else {
+            put("resumed_from", resumed.link)
+            if (resumed.link == null) put("resumed_from_withheld", "the link failed validation")
+            // By argument name and as given, from the same list as the summary's `ignored:` line.
+            val ignored = ignoredOnResume(args)
+            if (ignored.isNotEmpty()) put("ignored_arguments", buildJsonObject { ignored.forEach { put(it, args[it]!!) } })
+        }
         putOpt("next_link", nextLink)
         putOpt("page_link", pageLink)
         put(

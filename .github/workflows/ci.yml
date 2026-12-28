@@ -1,0 +1,62 @@
+# Runs the whole suite, the coverage ratchet and the fat-jar check on every push and pull request.
+#
+# Why a matrix: releases are built on one Windows workstation with JDK 25, so before this workflow the
+# POSIX-only paths (spool and sidecar permissions, the non-Windows update install) and the oldest
+# supported runtime, JDK 21, were never exercised before a release. The build declares no toolchain, so
+# the JDK that setup-java installs is the one that compiles (against the JDK 21 API, -Xjdk-release=21)
+# and runs the tests.
+#
+# Actions are pinned to full commit SHAs (resolved 2026-12-28 from the release tags in the comments), so
+# a moved tag cannot change what runs here. Bump them deliberately.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wrapper-validation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+  check:
+    needs: wrapper-validation
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        java: ["21", "25"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+      # check = test + jacocoTestCoverageVerification; shadowJar is finalized by verifyShadowJarServiceFiles.
+      # Dependency verification (gradle/verification-metadata.xml) and the wrapper's
+      # distributionSha256Sum apply to every download this makes.
+      - run: ./gradlew check shadowJar --no-build-cache
+        shell: bash
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-reports-${{ matrix.os }}-jdk${{ matrix.java }}
+          path: |
+            build/reports/tests/test
+            build/test-results/test
+          retention-days: 7

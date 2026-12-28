@@ -61,6 +61,9 @@ fun Server.registerLogSearchDetectionRuleTools(client: Rapid7Client) {
     apiTool(
         name = "logsearch_replace_detection_rule",
         description = "Replace a basic detection rule (PUT, Log Search API). Provide the full 'tag' object. $TAG_SHAPE",
+        // A PUT replaces the whole object, and what it had before is not kept anywhere: a client that
+        // confirms destructive tools should confirm this one, as it does replace_community_threat_indicators.
+        destructive = true,
         inputSchema = toolSchema("rule_id", "tag") {
             stringParam("rule_id", "The id of the detection rule to replace.")
             objectParam("tag", "The full replacement detection rule object. $TAG_SHAPE")
@@ -152,6 +155,9 @@ fun Server.registerLogSearchDetectionRuleTools(client: Rapid7Client) {
     apiTool(
         name = "logsearch_replace_notification",
         description = "Replace a detection-rule notification (PUT, Log Search API).",
+        // A PUT replaces the whole object, and what it had before is not kept anywhere: a client that
+        // confirms destructive tools should confirm this one, as it does replace_community_threat_indicators.
+        destructive = true,
         inputSchema = toolSchema("notification_id", "action") {
             stringParam("notification_id", "The id of the notification to replace.")
             objectParam("action", "The full replacement notification object.")
@@ -213,6 +219,10 @@ fun Server.registerLogSearchDetectionRuleTools(client: Rapid7Client) {
         ).toToolResult()
     }
 
+    // Left non-destructive, under the rule that a PATCH changes one object in place. Unverified
+    // (2026-12): whether this PATCH replaces the notification's target list or adds to it. Spec 3.0.2
+    // does not say, and it has not been measured. If it replaces, it belongs with the destructive
+    // tools; LogSearchDetectionRuleToolsTest pins the current choice so that changing it is deliberate.
     apiTool(
         name = "logsearch_update_notification_targets",
         description = "Modify the targets attached to a detection-rule notification (PATCH, Log Search API). " +
@@ -310,6 +320,9 @@ fun Server.registerLogSearchDetectionRuleTools(client: Rapid7Client) {
     apiTool(
         name = "logsearch_replace_target",
         description = "Replace a notification target (PUT, Log Search API).",
+        // A PUT replaces the whole object, and what it had before is not kept anywhere: a client that
+        // confirms destructive tools should confirm this one, as it does replace_community_threat_indicators.
+        destructive = true,
         inputSchema = toolSchema("target_id", "name", "type", "params_set") {
             stringParam("target_id", "The id of the target to replace.")
             stringParam("name", "The name of the target.")
@@ -398,6 +411,9 @@ fun Server.registerLogSearchDetectionRuleTools(client: Rapid7Client) {
     apiTool(
         name = "logsearch_replace_label",
         description = "Replace a label (PUT, Log Search API). Both name and color are required.",
+        // A PUT replaces the whole object, and what it had before is not kept anywhere: a client that
+        // confirms destructive tools should confirm this one, as it does replace_community_threat_indicators.
+        destructive = true,
         inputSchema = toolSchema("label_id", "name", "color") {
             stringParam("label_id", "The id of the label to replace.")
             stringParam("name", "The new name of the label.")

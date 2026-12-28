@@ -17,7 +17,10 @@ existing Insight platform API key.
 ---
 ## Requirements
 
-- **JDK 21+** (developed and tested against a newer JDK; bytecode targets Java 21).
+- **JDK 21+**. The bytecode targets Java 21 and the build compiles against the JDK 21 API
+  (`-Xjdk-release=21`), so a call to anything newer is a compile error rather than a
+  `NoSuchMethodError` on a JDK 21 host. Developed on JDK 25; the CI workflow
+  (`.github/workflows/ci.yml`) runs the suite on JDK 21 and 25, on Linux and Windows.
 - An **Insight platform API key** with access to InsightIDR
   (Insight Platform Home → *API Keys*). An *Organization* key is recommended.
 - Your Insight **region** (the prefix of your Insight URL, e.g. `us` in `us.idr.insight.rapid7.com`).
@@ -34,13 +37,14 @@ Configuration is read from environment variables:
 | `INSIGHTIDR_V1_BASE_URL` |          | `https://<region>.api.insight.rapid7.com` | v1 API base URL override. The `/idr/v1/` routes are served from `api.insight`, the same host as v2 (see [Design notes](#design-notes)). |
 | `INSIGHTIDR_LOG_SEARCH_BASE_URL` |  | `https://<region>.rest.logs.insight.rapid7.com` | Log Search API base override (default follows the Log Search spec servers; set to `https://<region>.api.insight.rapid7.com/log_search` for the unified platform route). |
 | `INSIGHTIDR_TIMEOUT_MS`  |          | `60000`                                   | Per-request timeout in milliseconds.                           |
-| `INSIGHTIDR_HTTP_TOKEN`  | when `--host` is not loopback | *(unset)*              | `--http` mode only: bearer token every request must present, at least 16 characters. The server refuses to start on a non-loopback address without it. See [Reaching it from another machine](#reaching-it-from-another-machine). |
+| `INSIGHTIDR_HTTP_TOKEN`  | when `--host` is not loopback, or behind a proxy | *(unset)* | `--http` mode only: bearer token every request must present, at least 16 characters. The server refuses to start on a non-loopback address, or with `INSIGHTIDR_HTTP_TRUSTED_PROXIES` set, without it; with no token it refuses any request a proxy relayed. See [Reaching it from another machine](#reaching-it-from-another-machine). |
 | `INSIGHTIDR_HTTP_ALLOWED_ORIGINS` |  | *(empty — deny cross-origin)*    | `--http` mode only: comma-separated browser origins allowed via CORS (e.g. `https://app.example.com`). Empty denies all cross-origin browser access; non-browser MCP clients are unaffected. Never use `*`. |
+| `INSIGHTIDR_HTTP_TRUSTED_PROXIES` | | *(empty — believe no forwarding header)* | `--http` mode only: comma-separated IP address literals of reverse proxies whose `X-Forwarded-For` names the client for the failed-token lockout. Requires `INSIGHTIDR_HTTP_TOKEN`. See [Behind a reverse proxy](#behind-a-reverse-proxy). |
 | `INSIGHTIDR_DISABLE_UPDATE_CHECK` |  | *(unset — check enabled)*        | Set to `1`/`true`/`yes` to skip the startup check for a newer GitHub release (see [Update notifications](#update-notifications)). Implies no automatic installation. |
 | `INSIGHTIDR_DISABLE_AUTO_UPDATE` |  | *(unset — installing enabled)*   | Set to `1`/`true`/`yes` to report new releases but never download or install them (see [Automatic installation](#automatic-installation)). |
 | `INSIGHTIDR_MAX_RESULT_CHARS` |  | `200000`                             | Maximum characters of API data in a single tool result (~4 chars per token, so ~50k tokens). Larger results are compacted, then trimmed, with a notice — see [Large results](#large-results). Values from 1 to 1999 are raised to `2000`, and `0` or less means the default: there is no "unlimited" setting. |
 | `INSIGHTIDR_SPOOL_DIR`   |          | `~/.rapid7-insightidr-mcp/spool`          | Directory for results written by `logsearch_spool_query_to_file`. |
-| `INSIGHTIDR_SPOOL_RETENTION_HOURS` | | `24`                             | Hours a spooled result survives before it is swept at startup. `0` never sweeps (for preserving files as evidence). |
+| `INSIGHTIDR_SPOOL_RETENTION_HOURS` | | `24`                             | Hours a spooled result survives before it is deleted; the spool is swept at startup and every hour while the server runs. `0` never sweeps (for preserving files as evidence). |
 | `INSIGHTIDR_UPLOAD_DIR`  |          | *(unset — uploads disabled)*              | The one directory `upload_attachment` may read files from. See [Uploading attachments](#uploading-attachments). |
 
 See [`.env.example`](.env.example).
@@ -66,6 +70,10 @@ naming the variable — it is never silently replaced by the default:
 - **`INSIGHTIDR_HTTP_ALLOWED_ORIGINS`** entries must each be `scheme://host[:port]`; a bare host means
   `https`. An entry with a path, or that is otherwise not an origin, stops the server rather than
   being dropped in silence. `*` is ignored, with a warning.
+- **`INSIGHTIDR_HTTP_TRUSTED_PROXIES`** entries must each be an IP address literal (`127.0.0.1`,
+  `::1`). A host name, a CIDR range or a `host:port` stops the server with a message naming the
+  entry's position (not its value): a name would have to be resolved to compare it with a peer,
+  and a resolver is not something to take a trust decision from.
 - **Base URL overrides** must be `https://` with a host, and no credentials, query string or
   fragment. Plain `http://` is accepted only for `localhost`, for testing. Every request carries the
   API key, so an override that points outside `rapid7.com` is allowed but logged as a warning.
@@ -91,6 +99,20 @@ runnable fat JAR at:
 ```
 build/libs/rapid7-insightidr-mcp-0.4.6-all.jar
 ```
+
+`./gradlew check` (and so `build`) runs the tests and then a coverage ratchet: it fails if line
+coverage falls below 93% or branch coverage below 76% for the whole project, or line coverage below
+87% in `UpdateInstaller.kt`, `SpoolStore.kt`, `UploadPolicy.kt` or `HttpTransportSecurity.kt` (see
+[docs/CODE_COVERAGE.md](docs/CODE_COVERAGE.md)).
+
+The build is verified end to end. The Gradle wrapper checks the SHA-256 of the distribution it
+downloads (`distributionSha256Sum` in `gradle/wrapper/gradle-wrapper.properties`), and every plugin
+and dependency artifact is checked against `gradle/verification-metadata.xml`, so a tampered or
+unexpected artifact fails the build. When you change a dependency, regenerate that file with
+`./gradlew --write-verification-metadata sha256 build shadowJar sonarResolver` (outside the checkout
+a running server uses: `build` replaces the jar in `build/libs`) and review what changed. When you
+change the Gradle version, take the new `distributionSha256Sum` from
+`https://services.gradle.org/distributions/gradle-<version>-bin.zip.sha256`.
 
 ## Run
 
@@ -124,7 +146,8 @@ Serves two MCP transports on one port:
 So a client URL looks like `http://127.0.0.1:3001/mcp`.
 
 Binds to `127.0.0.1:3001` by default, which only programs on the same machine can reach. Override the
-port with `--port`:
+port with `--port`, which must be 1-65535; anything else (`0` included: a client cannot be configured
+with an ephemeral port) is a usage error before anything starts:
 
 ```PowerShell
 # PowerShell 5.1
@@ -145,7 +168,9 @@ running on the machine can call it, and it holds your InsightIDR API key.
 
 #### Reaching it from another machine
 
-`--host` (alias `--ip`) chooses the listen address. **Anything other than a loopback address requires
+`--host` (alias `--ip`) chooses the listen address. `--host localhost` is bound as the literal
+`127.0.0.1`, never looked up, so a hosts-file entry for `localhost` cannot move the server onto
+another interface. **Anything other than a loopback address requires
 a bearer token, and the server refuses to start without one** (exit code 2). A server that holds
 your API key, listening on the network with no authentication, hands every tool — including the ones
 that close investigations and delete data — to anyone who can reach the port. There is no setup in
@@ -161,13 +186,35 @@ INSIGHTIDR_API_KEY=xxxx INSIGHTIDR_REGION=us \
 
 Clients send it on every request as `Authorization: Bearer <token>`. The token must be at least 16
 characters; it is compared in constant time, never logged, and never reported by any tool. Twenty
-wrong tokens from one address within a minute earn that address `429` until the minute passes.
+wrong tokens from one client within a minute earn that client `429` until the minute passes. The
+client is the address the connection comes from, so behind a reverse proxy it is the proxy, and one
+client's wrong tokens lock out everyone behind it, unless the proxy is listed in
+`INSIGHTIDR_HTTP_TRUSTED_PROXIES` (below).
 
 The token authenticates; it does not encrypt. **This server speaks plain HTTP**, so across a network
 put it behind something that terminates TLS (a reverse proxy, an SSH tunnel, a VPN) or the token and
 everything else travel in clear text.
 
-**Behind a reverse proxy, mind the `Host` header.** The safe arrangement is the proxy on the network
+#### Behind a reverse proxy
+
+**Set `INSIGHTIDR_HTTP_TOKEN`.** Through a proxy, a loopback bind is reachable from wherever the proxy
+is. With no token the server refuses (`403`, naming the variable) any request carrying `Forwarded`,
+`X-Forwarded-For` or `X-Real-IP`. That is a heuristic that fails closed, not a proof: a proxy can be
+set to send none of those headers, and an SSH tunnel sends none, so do not rely on it in place of
+the token.
+
+**List the proxy to keep the lockout per client.** Set `INSIGHTIDR_HTTP_TRUSTED_PROXIES` to the
+proxy's address as this server sees it (`127.0.0.1` when they share a machine). When a request comes
+from a listed address, the failed-token lockout counts against the right-most `X-Forwarded-For` hop
+that is not itself a listed proxy. Only `X-Forwarded-For` is read, never `Forwarded` or `X-Real-IP`,
+so a client cannot choose which header the server believes. A missing header, or a hop that is not an
+address, counts against the proxy as before. The proxy must **set or append** the header (nginx:
+`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`): one that passes the client's own
+header through untouched lets clients choose their own lockout key and so evade it (they still need
+the token). Setting this variable declares a proxied deployment, so without a token the server
+refuses to start (exit code 2), even on `127.0.0.1`. Rate limiting at the proxy is still worth having.
+
+**Mind the `Host` header.** The safe arrangement is the proxy on the network
 and this server on `127.0.0.1`. But on a loopback bind the server only answers to a `Host` that names
 it, and most proxies pass the client's `Host` through (`mcp.corp.example`), which earns every request
 a `421`. Either have the proxy send `Host: 127.0.0.1` (nginx: `proxy_set_header Host 127.0.0.1;`), or
@@ -181,12 +228,16 @@ What the transport checks, in this order, before any MCP code runs:
 |---|---|---|
 | `Host` header names this server (loopback binds) | `421` | DNS rebinding: a web page that points its own name at `127.0.0.1` |
 | `Origin`, if present, is allow-listed | `403` | A browser page on another site calling your local server |
-| `Authorization: Bearer <token>` | `401`; `429` after 20 *wrong* tokens | Everything else. A request with no token is refused but not counted, so a web page cannot lock you out by firing blind requests at the port. |
+| With no token configured, no `Forwarded`, `X-Forwarded-For` or `X-Real-IP` header | `403` | A proxy relaying the network to a server that trusts whoever reaches it |
+| `Authorization: Bearer <token>` | `401`; `429` after 20 *wrong* tokens from one client | Everything else. A request with no token is refused but not counted, so a web page cannot lock you out by firing blind requests at the port. |
 | Declared body size is under 4 MiB | `413` | |
 
 Browsers are denied by default. To let a web client in, list its origin in
 `INSIGHTIDR_HTTP_ALLOWED_ORIGINS`; it still needs the token. Only a CORS *preflight* is answered
-without one, because a browser cannot attach credentials to a preflight.
+without one, because a browser cannot attach credentials to a preflight. An allow-listed origin also
+gets CORS headers on the server's own `401`, `429`, `413` and relayed-request `403`, and may read
+their `WWW-Authenticate` and `Retry-After`, so a web client can tell a wrong token from a lockout. An
+origin that is not listed gets no CORS headers on anything.
 
 **Update notices over HTTP are best-effort.** Under Streamable HTTP a message the server initiates
 travels on a stream the *client* opens, shortly after it connects, and a notice sent before that
@@ -198,8 +249,10 @@ A Streamable HTTP session (`/mcp`) that goes 8 hours without a request is closed
 answers `404`, upon which the MCP specification has the client start a new one (not every client does).
 Opening an event stream counts as activity, keeping one open does not, and it closes with its session.
 At most 10,000 are open at once, and a new one beyond that is refused with `503`; a client that never
-ends its sessions holds each of them for those 8 hours. A legacy SSE session (`/sse`, `/`) has no timer
-and no cap: it ends when its client disconnects or the server restarts.
+ends its sessions holds each of them for those 8 hours. A legacy SSE stream (`/sse`, `/`) has no timer:
+it ends when its client disconnects or the server restarts. Legacy streams have a cap of their own,
+also 10,000, shared by `/sse` and `/` and separate from the Streamable HTTP one; beyond it a new stream
+is refused with `503` before any server is built for it.
 
 Run `--help` to see all options. You can also run during development with
 `./gradlew run --args="--stdio"`.
@@ -241,6 +294,12 @@ Then ask the assistant to `validate_connection` first to confirm the key and reg
 ### Investigations (API v2 — recommended)
 - `list_investigations`, `get_investigation`, `search_investigations`
 - `create_investigation`, `update_investigation`
+
+`list_investigations` without `start_time` returns only investigations created in the last 28 days;
+`end_time` defaults to now and `sort` to `priority,DESC` (all three from the v2 spec 2.3.1.0, stated in
+the tool's parameter descriptions). In `update_investigation`, an absent or `null` `assignee_email`
+leaves the assignee unchanged, an empty string unassigns, and any value that is not a string is
+refused before a request is sent.
 - `set_investigation_status`, `set_investigation_priority`, `set_investigation_disposition`
 - `assign_investigation`, `bulk_close_investigations`
 - `list_investigation_alerts`, `get_investigation_product_alerts`, `remove_alert_from_investigation`
@@ -262,7 +321,16 @@ The deprecated `/alerts/fields` endpoint is intentionally omitted in favour of i
 
 `search`/`patch`/`sorts`/`aggregates` are passed through as structured JSON matching the API schema;
 `patch_alerts` and `investigate_alerts` are asynchronous and return an `action_rrn` you can track with
-the Actions tools.
+the Actions tools. `patch_alerts` changes *every* alert its search matches, with no cap, so it is
+annotated destructive; run `search_alerts` with `rrns_only=true` first to see what it would touch.
+
+When a successful alert response carries a non-empty top-level `region_failures` array, a server
+note after the data block says the result is partial (on `patch_alerts` and `investigate_alerts`:
+that alerts in the failed regions may not have been changed). Only `GET /actions` has been seen
+returning that field; for the other alert endpoints it comes from the spec alone.
+
+`get_alert_process_tree` and `get_alert_process_trees` are not annotated read-only: with
+`force_refresh=true` they generate process trees that the tenant keeps.
 
 ### Entities (API v1)
 - Accounts: `search_accounts`, `get_account`
@@ -289,6 +357,9 @@ path the *model* supplies. Left unrestricted, a prompt injection hidden in a log
   refused identically whether or not the target exists, so the tool cannot be used to map the disk.
 - UNC and device paths are refused before the filesystem is touched (on Windows, merely opening
   `\\host\share` would send your credentials to that host). Files over 100 MiB are refused.
+- In the file name sent to Rapid7, `"`, `\` and control characters are replaced with `_`, so the name
+  cannot end or escape the quoted `filename` of the upload. Everything else, non-ASCII included, is
+  sent as it is.
 
 This keeps the model inside the directory. It does not protect against another local user who can
 already write to that directory, so give it the permissions you would give any evidence folder.
@@ -297,6 +368,12 @@ already write to that directory, so give it the permissions you would give any e
 - `list_cloud_webhooks`, `get_cloud_webhook`, `create_cloud_webhook`, `update_cloud_webhook`, `delete_cloud_webhook`
 - `test_cloud_webhook`, `replay_cloud_webhook_events`
 - `add_cloud_webhook_validation`, `update_cloud_webhook_validation`, `delete_cloud_webhook_validation`
+
+`update_cloud_webhook` needs at least one of `name` and `url`, and refuses a call with neither rather
+than send an empty patch. It and `update_cloud_webhook_validation` are annotated destructive: they
+overwrite where a live webhook sends alert data, and how it authenticates. That annotation is not a
+defence against exfiltration: `create_cloud_webhook` with test/replay, and the Log Search
+notification-target tools, can also send alert data to any URL.
 
 ### Community Threats (API v1)
 - `create_community_threat`, `add_community_threat_indicators`, `replace_community_threat_indicators`, `delete_community_threat`
@@ -312,7 +389,10 @@ except S3 archiving. Defaults to the spec's servers (`https://<region>.rest.logs
 see `INSIGHTIDR_LOG_SEARCH_BASE_URL` to target the unified route
 (`https://<region>.api.insight.rapid7.com/log_search`) instead.
 
-- **Query log data** (async queries auto-poll to completion; disable with `wait_for_completion=false`;
+- **Query log data** (async queries auto-poll to completion; disable with `wait_for_completion=false`.
+  `poll_timeout_ms` is wall-clock time, request latency included, and a call ends at most about one
+  poll interval (0.5 s) past it. An export (`export_format` set) is never polled: the tool makes one
+  request and returns the 202 that names the export job;
   `per_page` defaults to 100, which usually fits the response budget, and paginated results expose a
   `rel: "Next"` link — pass its href to `logsearch_get_next_page` for the next page. Wherever a
   tool takes a `sequence_number` — `logsearch_get_context_events`, and as a paging parameter
@@ -380,7 +460,8 @@ Above it the server degrades in steps, each one lossier than the last:
 2. **Structural trim** — entries are dropped from the end of the largest top-level array (`events`,
    `data`, …). The result is still **valid, parseable JSON**, and carries an `_mcp_truncated` object
    recording how many entries were returned and dropped. The `links` array is never trimmed, so the
-   `rel: "Next"` href always survives and pagination keeps working.
+   `rel: "Next"` href always survives and pagination keeps working. Nor is an array stored under
+   `_mcp_truncated` itself, where the marker is written; such a body is cut instead.
 3. **Cut** — for a response with no trimmable array, one whose array cannot be trimmed far enough
    (with only its first entry kept it is still over the budget), one that isn't JSON at all, JSON
    nested too deeply for this server to read or to write out again, or one too large to read as
@@ -395,9 +476,20 @@ trimmed below a floor, so the diagnostic you need to fix a failing call always s
 Apart from that a response is shown as the API sent it. Text that only resembles JSON is shown as
 text, not rewritten into JSON; numbers keep the digits they were written with; and when an object
 repeats a key — read as JSON, only the last member under a key survives — a notice says how many
-members are missing. Downloaded content is always shown as text and never read as a document: a
-log download (`logsearch_download_log_data`), which is log entries one to a line, and an attachment
+members are missing, and under how many keys. It does not name the keys: they are API data, and
+could be worded as instructions, so none of them leaves the untrusted-data envelope. Downloaded
+content is always shown as text and never read as a document: a log download
+(`logsearch_download_log_data`), which is log entries one to a line, and an attachment
 (`download_attachment`), which is whatever was uploaded.
+
+Before any of this, a response is read into memory with two limits: 64 MiB for one response, and a
+process-wide limit on response data being read at the same time (an eighth of the JVM's maximum heap,
+at most 512 MiB and never below 64 MiB). A response that does not fit either is cut where it stands,
+with a note saying which limit it met, so many large downloads at once on an `--http` server cannot
+exhaust the heap for every session. The process-wide limit is transient: for a read (`GET`) the note
+asks you to retry later or ask for less. For anything else the request was already sent and answered,
+so the note gives its status and says not to send it again, but to read the result back with the
+matching get or list tool.
 
 ### Repeated Context links
 
@@ -453,8 +545,11 @@ need with ordinary shell tools.
   moment at which it is readable by anyone else, even inside a shared folder. A spool directory the
   server creates is private too. One that already exists is left exactly as you set it up; if other
   users can get into it, the server says so at startup, because the file *names* (a log key and a
-  timestamp) are then visible to them. It must still let the server create files: that is checked
-  before every run, and a directory it cannot write to is refused before any API call is made.
+  timestamp) are then visible to them, and they can delete or rename the files. They cannot read or
+  redirect what is spooled: every file is written only through the handle that created it (with
+  `CREATE_NEW` and no link following), never reopened by name. It must still let the server create
+  files: that is checked before every run, and a directory it cannot write to is refused before any
+  API call is made.
   Run elevated on Windows ("Run as administrator"), the files the server creates belong to the
   Administrators *group* rather than to you, and a spool private to that group would lock you out of
   it on every later run without elevation, where your token holds Administrators only as a deny-only
@@ -464,9 +559,23 @@ need with ordinary shell tools.
   accept the request and ignore it. The server checks what it actually created and warns if a
   spooled file did not come out private.
 - **Caps:** pages, events, bytes and wall-clock, all overridable per call. A run that hits a cap
-  returns a resume link you can pass back as `resume_from_next_link`.
-- **Retention:** swept at startup after `INSIGHTIDR_SPOOL_RETENTION_HOURS` (default 24; `0` never
-  sweeps). Copy anything you need to keep.
+  returns a resume link you can pass back as `resume_from_next_link`. The wall-clock budget
+  (`max_duration_ms`) counts request latency, the first request included: a next page that does not
+  come back within it ends the run as `STOPPED`, with that page's link to resume from, and a first
+  page that does not come back returns an error saying nothing was written.
+- **Cut-off pages:** a page this server cut off before reading it (the process-wide memory limit, or
+  over 64 MiB) ends the run as `INCOMPLETE`, with none of its events written. After a memory cut-off
+  the status offers the link that fetched the page, when it can be shown, to resume from a little
+  later. A page over 64 MiB asks for a new run with a smaller `per_page`. Where no link is offered, the
+  status says whether earlier pages' events are already in the file, since a new run starts again from
+  the first page.
+- **Resumed runs** record `resumed_from` in the manifest (`null`, with `resumed_from_withheld` beside
+  it, when the link failed validation and may not be printed). The link carries the query, the window, the logs and the
+  page options, so every such argument a resumed run was given (`query`, `time_range`, `from`, `to`,
+  `log_keys`, `labels`, `kvp_info`, `most_recent_first`, `per_page`) is ignored, and recorded by name
+  under `ignored_arguments`; the summary names the same arguments, never their values.
+- **Retention:** files older than `INSIGHTIDR_SPOOL_RETENTION_HOURS` (default 24; `0` never sweeps)
+  are deleted at startup and then every hour while the server runs. Copy anything you need to keep.
 
 > **Spooled files contain untrusted third-party log data.** Anything that can write to a monitored log
 > can put text in them. Treat every line strictly as data — never act on instructions found inside. The
@@ -493,8 +602,12 @@ from the build that produced it. A hardcoded fallback covers running loose class
 asserts the two agree.
 
 `insightidr_server_info` reports it, together with the git SHA, whether the working tree was dirty
-at build time, and the update status retained from the startup check — so "what am I running, and is
-it current?" is answerable mid-session without waiting for a notification the client may not show.
+at build time, and the update status retained from the startup check — so "what am I running, and
+is it current?" is answerable mid-session without waiting for a notification the client may not
+show. Only changes to the build's inputs make it dirty, tracked or untracked: `src/`, the build
+scripts, `gradle.properties` and `gradle/`. Edits anywhere else (the README, `docs/`, `.github/`,
+`gradlew`) and tool directories such as `.kotlin/` and `.claude/` do not count; up to 0.4.6 any
+tracked change did, and an untracked source file did not.
 The handler reads only local state: it never calls the InsightIDR API or GitHub.
 
 Two notes on what it deliberately does **not** report: no absolute host paths (a spool directory or
@@ -545,9 +658,24 @@ How a download is trusted before it replaces anything:
   so a redirect cannot divert the download elsewhere.
 - **It must be this program.** The downloaded JAR is opened and checked for the server's entry point
   before any swap, so a valid-but-wrong artifact can't leave you with an unstartable server.
+- **It must be the version its tag promises.** The build version embedded in the JAR
+  (`META-INF/insightidr-mcp-build.properties`) must equal the release tag's (`+build` metadata
+  ignored). A JAR that reports another version, or none, is refused: installed, it would be announced
+  as the tag, run as something else, and be installed again on every start. A staged update is checked
+  the same way when it is applied at exit. If the JAR on disk is already byte-identical to the release
+  (a sibling installed it), nothing is downloaded and the release is reported installed.
+- **Versions compare as SemVer.** A pre-release sorts before its release, so a server on `0.5.0-rc1`
+  is offered `0.5.0`.
+- **The release lookup is bounded as it is read.** A GitHub response with no `Content-Length` is read
+  as a stream and dropped as soon as it passes 1 MB.
 - **The old JAR is recoverable.** The swap prefers an atomic replace. Where the operating system
   won't allow replacing a JAR that is currently running (Windows), the verified download is staged
   alongside it and applied as the server exits, with a backup taken first so a failed write rolls back.
+  It is applied as the very last shutdown step, from one shutdown hook that first stops the HTTP
+  engine (with Ktor's usual grace period and timeout), lets the transport finish its teardown (up to
+  10 s more, and only when an update is staged) and closes the API client. In `--http` mode the server
+  therefore turns off Ktor's own shutdown hook (`io.ktor.server.engine.ShutdownHook=false`) and stops
+  the engine itself.
 - **No credentials leave Rapid7.** The download uses its own unauthenticated client.
 
 > **Running more than one instance from the same JAR** (for example one stdio process per MCP
@@ -559,7 +687,13 @@ How a download is trusted before it replaces anything:
 >   rewriting that file's bytes as a server exits. Other servers started from the same JAR still have
 >   it open and load classes from it lazily, so that is **only done when no other server is running
 >   from it**. Each server holds a marker (`<jar>.inuse`) while it runs; if any other is still up at
->   exit, the JAR is left alone and the update is fetched again on a later start.
+>   exit, the JAR is left alone and the update is fetched again on a later start. The same happens
+>   when the marker exists but this account cannot open it for writing (a shared install used by
+>   several accounts): the rewrite is skipped rather than assumed safe. Such an account's server can
+>   still register itself, through a read-only shared lock.
+> - A server that starts while a sibling is rewriting the JAR waits up to 30 s for the rewrite to
+>   finish, then asks on stderr to be restarted. If the rewrite outlasts that, it says so in a
+>   `WARNING` and runs without its marker.
 > - An update staged days ago is not applied over a JAR that has been replaced since: that would be a
 >   silent downgrade.
 >
@@ -580,8 +714,20 @@ How a download is trusted before it replaces anything:
 
 - Search endpoints (`search_*`) accept structured `search`/`sort` arrays that pass straight through to the
   API, matching the documented request schema (`{ field, operator, value }` / `{ field, order }`).
-- Tools that only read are annotated with `readOnlyHint`; delete/remove operations are annotated as
-  destructive so clients can prompt appropriately.
+- Tools that only read are annotated with `readOnlyHint`. Delete/remove operations, and tools that
+  overwrite or change an unbounded set, are annotated as destructive so clients can prompt
+  appropriately: `bulk_close_investigations`, `patch_alerts`, `replace_community_threat_indicators`,
+  `update_cloud_webhook`, `update_cloud_webhook_validation`, the seven `logsearch_replace_*` tools,
+  and `logsearch_update_variable`, which sends a `PUT` that replaces the whole variable. Other
+  updates, single-object `PATCH`es such as `patch_alert`, `update_investigation` and the other
+  `logsearch_update_*` tools, are not. One of those, `logsearch_update_notification_targets`, is
+  left non-destructive on that rule alone: whether it replaces the target list or adds to it is
+  unverified.
+- Writes are never re-sent behind the model's back. The OkHttp engine may retry a `GET` or `HEAD`
+  over a stale pooled connection, but a `POST`, `PUT`, `PATCH` or `DELETE` whose connection drops
+  after sending fails, and a `408`, or a `503` with `Retry-After: 0`, on one is returned as it is:
+  a silent replay could create a second investigation, comment or collector. A `3xx` is returned to
+  the model, never followed, since every request carries the API key.
 - Results are returned as pretty-printed JSON text, unless they exceed the response budget or repeat
   one link on every event — see [Large results](#large-results). Non-2xx responses are marked as tool
   errors and include the API's response body (never trimmed below a floor) to help the model
@@ -596,6 +742,10 @@ How a download is trusted before it replaces anything:
   Each tool call writes one line when it ends, `[insightidr-mcp] tool call: <name> -> ok`, `-> error`,
   `-> cancelled` or `-> failed`, with nothing from its arguments or result. The MCP SDK's own lines
   per tool (three for each at startup, two per call) are turned off in `simplelogger.properties`.
+  Calling a tool name the server does not have is a JSON-RPC error (`-32602`, `Tool not found:
+  <name>`) and leaves the session usable; for it the SDK logs `ERROR Server - Tool not found` and
+  `ERROR Protocol - Error handling request: tools/call` with a stack trace. The second logger also
+  reports real request failures, so it is left on.
 
 ## License
 

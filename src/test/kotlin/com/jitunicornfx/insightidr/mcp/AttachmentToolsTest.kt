@@ -1,6 +1,7 @@
 package com.jitunicornfx.insightidr.mcp
 
 import com.jitunicornfx.insightidr.mcp.tools.registerAttachmentTools
+import io.ktor.client.engine.mock.toByteArray
 import io.ktor.http.HttpMethod
 import kotlinx.coroutines.runBlocking
 import java.io.File
@@ -276,6 +277,20 @@ class AttachmentToolsTest {
         assertTrue(result.isError == true)
         assertTrue("upload limit" in text(result), text(result))
         assertTrue(h.requests.isEmpty())
+    }
+
+    @Test
+    fun `a model-chosen upload name reaches the wire with nothing that ends the quoted filename`() = runBlocking {
+        // The model names the attachment; a trailing backslash would escape the closing quote for a
+        // receiver that reads quoted-pairs. The file's own name is only the fallback.
+        File(uploadDir, "evidence.txt").writeText("evidence")
+        val h = uploading()
+
+        val result = h.call("upload_attachment", mapOf("file_path" to "evidence.txt", "filename" to "report\\"))
+
+        assertFalse(result.isError == true, text(result))
+        val multipart = String(h.lastRequest.body.toByteArray(), Charsets.UTF_8)
+        assertTrue("filename=\"report_\"" in multipart, multipart)
     }
 
     @Test

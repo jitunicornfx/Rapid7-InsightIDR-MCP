@@ -90,6 +90,9 @@ fun Server.registerLogSearchManagementTools(client: Rapid7Client) {
         name = "logsearch_replace_logset",
         description = "Replace a log set's definition (PUT, Log Search API). Provide the full logset object " +
             "as returned by logsearch_get_logset (fields: id, name, description, user_data, logs_info, rrn).",
+        // A PUT replaces the whole object, and what it had before is not kept anywhere: a client that
+        // confirms destructive tools should confirm this one, as it does replace_community_threat_indicators.
+        destructive = true,
         inputSchema = toolSchema("logset_id", "logset") {
             stringParam("logset_id", "The id (UUID) of the log set to replace.")
             objectParam("logset", "The full replacement log set object (same shape as the API returns).")

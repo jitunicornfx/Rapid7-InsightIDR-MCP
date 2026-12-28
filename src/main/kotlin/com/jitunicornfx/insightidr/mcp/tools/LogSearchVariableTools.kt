@@ -71,6 +71,9 @@ fun Server.registerLogSearchVariableTools(client: Rapid7Client) {
     apiTool(
         name = "logsearch_update_variable",
         description = "Update a LEQL variable (PUT, Log Search API). Name and value are required.",
+        // Named "update", but a PUT that replaces the whole variable: a description left out is gone,
+        // and nothing keeps the old value. So it is marked as the replace_* tools are.
+        destructive = true,
         inputSchema = toolSchema("variable_id", "name", "value") {
             stringParam("variable_id", "The id of the variable to update.")
             stringParam("name", "The name of the variable.")
@@ -166,6 +169,9 @@ fun Server.registerLogSearchVariableTools(client: Rapid7Client) {
     apiTool(
         name = "logsearch_replace_metric",
         description = "Replace a pre-computed query definition (PUT, Log Search API). The 'metric' object: " + METRIC_SHAPE,
+        // A PUT replaces the whole object, and what it had before is not kept anywhere: a client that
+        // confirms destructive tools should confirm this one, as it does replace_community_threat_indicators.
+        destructive = true,
         inputSchema = toolSchema("metric_id", "metric") {
             stringParam("metric_id", "The UUID of the pre-computed query to replace.")
             objectParam("metric", "The replacement pre-computed query definition object.")
